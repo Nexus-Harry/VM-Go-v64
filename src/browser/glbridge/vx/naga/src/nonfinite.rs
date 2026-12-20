@@ -10,6 +10,7 @@ const SPAN: Span = Span::UNDEFINED;
 
 fn bits(e: &E) -> Option<u32> {
     match *e {
+        E::Literal(Literal::F16(value)) if !value.is_finite() => Some(value.to_f32().to_bits()),
         E::Literal(Literal::F32(value)) if !value.is_finite() => Some(value.to_bits()),
         _ => None,
     }
@@ -35,10 +36,15 @@ impl Runtime<'_> {
         id
     }
 
-    fn float(&mut self, value: u32) -> Expr {
+    fn float(&mut self, value: u32, expr: &E) -> Expr {
         let pointer = self.add(E::GlobalVariable(self.words[&value]));
         let word = self.add(E::Load { pointer });
-        self.add(E::As { expr: word, kind: ScalarKind::Float, convert: None })
+        let float = self.add(E::As { expr: word, kind: ScalarKind::Float, convert: None });
+        if matches!(expr, E::Literal(Literal::F16(_))) {
+            self.add(E::As { expr: float, kind: ScalarKind::Float, convert: Some(2) })
+        } else {
+            float
+        }
     }
 
     fn global(&mut self, id: Expr) -> Result<Expr> {
@@ -47,7 +53,7 @@ impl Runtime<'_> {
         }
         let expr = &self.global_expressions[id];
         let remapped = if let Some(value) = bits(expr) {
-            self.float(value)
+            self.float(value, expr)
         } else if let E::Constant(handle) = *expr {
             self.global(self.constants[handle].init)?
         } else {
@@ -83,7 +89,7 @@ impl Runtime<'_> {
                 }
                 _ => if let Some(value) = bits(expr) {
                     dynamic.insert(id);
-                    self.float(value)
+                    self.float(value, expr)
                 } else {
                     let expr = crate::remap::remap_expression(expr, &|operand| handles[operand.index()])
                         .ok_or("unsupported expression in shader with nonfinite constants")?;
@@ -181,7 +187,11 @@ pub(super) fn lower(module: &mut Module) -> Result<()> {
     }
     for (_, expr) in module.global_expressions.iter_mut() {
         if bits(expr).is_some() {
-            *expr = E::Literal(Literal::F32(0.0));
+            *expr = if matches!(expr, E::Literal(Literal::F16(_))) {
+                E::Literal(Literal::F16(half::f16::ZERO))
+            } else {
+                E::Literal(Literal::F32(0.0))
+            };
         }
     }
     Ok(())

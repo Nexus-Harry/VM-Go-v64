@@ -183,7 +183,7 @@ export function runBoundedLoop(context)
     return serialCase(context, {
         fixture: "vulkan-device-scope-bounded-loop", width: 2, groups: 2,
         expected: { payload: [0, 49, 363, 375], observed: [0xffffffff, 0, 49, 363] },
-        negative: code => [[stalledCounter(code), "expected a unit increment"]],
+        negative: code => [[stalledCounter(code), "expected a nonzero constant step"]],
     });
 }
 

@@ -16,7 +16,7 @@
     // Naga's WGSL entry interface consists of individual attributes or a
     // result struct. Leave its computations and discard in a helper and
     // append the counter to the outputs of the original draw.
-    function countedSource(source, entryPoint, slot) {
+    function appendFragmentOutput(source, entryPoint, slot, bias) {
         const entry = new RegExp("@fragment\\s+fn\\s+" + entryPoint + "\\s*\\(").exec(source);
         if (!entry) throw new PreciseOcclusionError("precise occlusion requires a recognized fragment entry point");
         const start = entry.index + entry[0].length;
@@ -25,7 +25,7 @@
             if (source[end] === "(") ++nesting;
             else if (source[end] === ")") --nesting;
         }
-        const params = source.slice(start, end - 1);
+        let params = source.slice(start, end - 1);
         const args = params.replace(outputAttributes, "");
         const argumentsList = args.split(",").filter(p => p.trim()).map(p => p.split(":")[0].trim()).join(", ");
         const bodyAt = source.indexOf("{", end);
@@ -44,21 +44,42 @@
             const location = /@location\((\d+)\)/.exec(attr);
             return !location || Number(location[1]) < slot;
         });
-        if (members.some(([attr]) => attr.includes("@blend_src")))
+        if (!bias && members.some(([attr]) => attr.includes("@blend_src")))
             throw new PreciseOcclusionError("precise occlusion with dual-source blending is unsupported");
 
-        let name = "v86_occlusion";
+        let name = bias ? "v86_d24" : "v86_occlusion";
         while (source.includes(name)) name += "_";
+        let attribute = "@location(" + slot + ")", value = "1.0", prelude = "";
+        if (bias) {
+            if (outputs.some(([attr]) => attr.includes("@builtin(frag_depth)"))) return source;
+            attribute = "@builtin(frag_depth)";
+            let position = /@builtin\(position\)\s+(\w+)\s*:/.exec(params)?.[1];
+            if (!position) {
+                position = name + "_position";
+                params += (params.trim() && !params.trim().endsWith(",") ? ", " : "") +
+                    "@builtin(position) " + position + ": vec4f";
+            }
+            const z = position + ".z";
+            // Metal can implement depth24plus with floating point depth.
+            // Apply the fixed UNORM unit independently of the Z exponent.
+            let delta = (bias.depthBias / 0xffffff) + "f";
+            if (bias.depthBiasSlopeScale) delta += " + " + bias.depthBiasSlopeScale +
+                "f * max(abs(dpdx(" + z + ")), abs(dpdy(" + z + ")))";
+            if (bias.depthBiasClamp) delta = (bias.depthBiasClamp > 0 ? "min" : "max") +
+                "(" + delta + ", " + bias.depthBiasClamp + "f)";
+            prelude = "    let " + name + "_depth = clamp(" + z + " + (" + delta + "), 0.0, 1.0);\n";
+            value = name + "_depth";
+        }
         const call = name + "_body(" + argumentsList + ")";
         return source.slice(0, entry.index) + "fn " + name + "_body(" + args + ")" +
             (type ? " -> " + type + " " : " ") + source.slice(bodyAt) +
             "\nstruct " + name + "_result {\n" + outputs.map(([attr, field, fieldType]) =>
                 "    " + attr + " " + field + ": " + fieldType + ",\n").join("") +
-            "    @location(" + slot + ") " + name + "_samples: f32,\n};\n" +
+            "    " + attribute + " " + name + "_extra: f32,\n};\n" +
             "@fragment fn " + entryPoint + "(" + params + ") -> " + name + "_result {\n" +
-            "    " + (type ? "let " + name + "_value = " : "") + call + ";\n" +
+            prelude + "    " + (type ? "let " + name + "_value = " : "") + call + ";\n" +
             "    return " + name + "_result(" + outputs.map(([, field]) =>
-                name + "_value" + (type === result ? "." + field : "") + ", ").join("") + "1.0);\n}\n";
+                name + "_value" + (type === result ? "." + field : "") + ", ").join("") + value + ");\n}\n";
     }
 
     class PreciseOcclusionCounter {
@@ -91,7 +112,7 @@
             const source = this.vx.fragmentSources.get(fragment.module);
             if (!source) throw new PreciseOcclusionError("precise occlusion requires translated fragment source");
             return { ...original, fragment: { ...fragment,
-                module: this.vx.device.createShaderModule({ code: countedSource(source, fragment.entryPoint, this.slot) }),
+                module: this.vx.device.createShaderModule({ code: appendFragmentOutput(source, fragment.entryPoint, this.slot) }),
                 targets: [...Array.from({ length: this.slot }, (_, i) => fragment.targets[i] || null), this.target(enabled)],
             } };
         }
@@ -166,16 +187,16 @@
             this.bound = 0;
         }
 
-        end(pool, index, memory) {
+        end(pool, index, memory, append) {
             if (this.query?.pool !== pool || this.query.index !== index || !memory || index * 8 + 8 > memory.buffer.size)
                 throw new PreciseOcclusionError("precise occlusion query end does not match its begin");
             const vx = this.vx;
             vx.endPass();
-            vx.encoder().copyBufferToBuffer(this.query.total, 0, memory.buffer, index * 8, 8);
+            vx.publishQueryResult(this.query.total, 0, memory, index, append);
             this.query = null;
             vx.resumePass();
         }
     }
 
-    global.V86VXPreciseOcclusion = { PreciseOcclusionCounter, PreciseOcclusionError };
+    global.V86VXPreciseOcclusion = { PreciseOcclusionCounter, PreciseOcclusionError, appendFragmentOutput };
 })(typeof globalThis !== "undefined" ? globalThis : this);

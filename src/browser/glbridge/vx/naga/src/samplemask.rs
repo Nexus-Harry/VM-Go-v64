@@ -16,7 +16,7 @@ fn is_mask(module: &naga::Module, ty: Handle<Type>) -> bool {
     }
 }
 
-pub fn lower(module: &mut naga::Module) {
+pub fn lower(module: &mut naga::Module, coverage: Option<u32>) {
     let masks: Vec<Handle<naga::GlobalVariable>> = module.global_variables.iter()
         .filter(|(_, v)| is_mask(module, v.ty) && v.init.is_some_and(|i| matches!(module.global_expressions[i], Expression::Literal(Literal::U32(_)))))
         .map(|(h, _)| h).collect();
@@ -40,8 +40,12 @@ pub fn lower(module: &mut naga::Module) {
             while i < f.body.len() {
                 if let Statement::Store { value, .. } = &mut f.body[i] {
                     if *value == argument {
+                        let mask = coverage.map(|bits| f.expressions.append(Expression::Literal(Literal::U32(bits)), Span::UNDEFINED));
                         let first = f.expressions.len();
-                        let cast = f.expressions.append(Expression::As { expr: argument, kind: ScalarKind::Sint, convert: None }, Span::UNDEFINED);
+                        let covered = mask.map_or(argument, |right| f.expressions.append(Expression::Binary {
+                            op: naga::BinaryOperator::And, left: argument, right,
+                        }, Span::UNDEFINED));
+                        let cast = f.expressions.append(Expression::As { expr: covered, kind: ScalarKind::Sint, convert: None }, Span::UNDEFINED);
                         *value = f.expressions.append(Expression::Compose { ty: array_ty, components: Vec::from([cast]) }, Span::UNDEFINED);
                         let emit = Statement::Emit(f.expressions.range_from(first));
                         f.body.splice(i..i, Block::from_vec(Vec::from([emit])));
@@ -53,6 +57,12 @@ pub fn lower(module: &mut naga::Module) {
         }
         // the result's member: element 0 of the array the wrapper loads, bit cast
         let Some(result) = module.entry_points[e].function.result.clone() else { continue };
+        if matches!(result.binding, Some(Binding::BuiltIn(BuiltIn::SampleMask))) && is_mask(module, result.ty) {
+            let f = &mut module.entry_points[e].function;
+            f.result.as_mut().unwrap().ty = u32_ty;
+            returns(&mut f.body, &mut f.expressions, u32_ty, None);
+            continue;
+        }
         let (members, span) = match &module.types[result.ty].inner {
             TypeInner::Struct { members, span } => (members.clone(), *span),
             _ => continue,
@@ -64,18 +74,19 @@ pub fn lower(module: &mut naga::Module) {
         let new_ty = module.types.insert(Type { name: None, inner: TypeInner::Struct { members: changed, span } }, Span::UNDEFINED);
         let f = &mut module.entry_points[e].function;
         f.result.as_mut().unwrap().ty = new_ty;
-        returns(&mut f.body, &mut f.expressions, new_ty, index);
+        returns(&mut f.body, &mut f.expressions, new_ty, Some(index));
     }
 }
 
-fn returns(block: &mut Block, expressions: &mut naga::Arena<Expression>, ty: Handle<Type>, index: usize) {
+fn returns(block: &mut Block, expressions: &mut naga::Arena<Expression>, ty: Handle<Type>, index: Option<usize>) {
     let mut i = 0;
     while i < block.len() {
         let mut insert = None;
         match &mut block[i] {
             Statement::Return { value: Some(value) } => {
-                if let Expression::Compose { ref components, .. } = expressions[*value] {
-                    if components.len() > index {
+                if let Some(index) = index {
+                    if let Expression::Compose { ref components, .. } = expressions[*value] {
+                        if components.len() <= index { return; }
                         let mut parts = components.clone();
                         let first = expressions.len();
                         let element = expressions.append(Expression::AccessIndex { base: parts[index], index: 0 }, Span::UNDEFINED);
@@ -83,6 +94,12 @@ fn returns(block: &mut Block, expressions: &mut naga::Arena<Expression>, ty: Han
                         *value = expressions.append(Expression::Compose { ty, components: parts }, Span::UNDEFINED);
                         insert = Some(Statement::Emit(expressions.range_from(first)));
                     }
+                }
+                else {
+                    let first = expressions.len();
+                    let element = expressions.append(Expression::AccessIndex { base: *value, index: 0 }, Span::UNDEFINED);
+                    *value = expressions.append(Expression::As { expr: element, kind: ScalarKind::Uint, convert: None }, Span::UNDEFINED);
+                    insert = Some(Statement::Emit(expressions.range_from(first)));
                 }
             },
             Statement::Block(b) => returns(b, expressions, ty, index),
@@ -100,35 +117,79 @@ fn returns(block: &mut Block, expressions: &mut naga::Arena<Expression>, ty: Han
     }
 }
 
-/// Force four-sample shading by making the sample index affect raster coverage.
-pub fn per_sample(module: &mut naga::Module, alpha_to_coverage: bool) -> Result<(), &'static str> {
+// Internal location consumed before emitting the fragment interface.
+pub(super) const POSITION: u32 = 254;
+
+fn is_position(arg: &naga::FunctionArgument) -> bool {
+    matches!(arg.binding, Some(Binding::Location { location: POSITION, .. }))
+}
+
+pub(super) fn single_position(module: &mut naga::Module) {
+    for entry in &mut module.entry_points {
+        if entry.stage != naga::ShaderStage::Fragment { continue; }
+        let f = &mut entry.function;
+        let Some(index) = f.arguments.iter().position(is_position) else { continue };
+        let ty = f.arguments.remove(index).ty;
+        let half = module.global_expressions.append(Expression::Literal(Literal::F32(0.5)), Span::UNDEFINED);
+        let init = module.global_expressions.append(Expression::Compose { ty, components: vec![half, half] }, Span::UNDEFINED);
+        let center = module.constants.append(naga::Constant { name: None, ty, init }, Span::UNDEFINED);
+        for (_, expression) in f.expressions.iter_mut() {
+            if let Expression::FunctionArgument(id) = expression {
+                if *id == index as u32 { *expression = Expression::Constant(center); }
+                else if *id > index as u32 { *id -= 1; }
+            }
+        }
+    }
+}
+
+/// Combine shader coverage with alpha coverage without changing invocation frequency.
+pub fn apply_coverage(module: &mut naga::Module, per_sample: bool, alpha_to_coverage: bool, four: bool, replay: bool, coverage: Option<u32>) -> Result<(), &'static str> {
     let uint = module.types.insert(Type { name: None, inner: TypeInner::Scalar(Scalar::U32) }, Span::UNDEFINED);
     let float4 = module.types.insert(Type { name: None, inner: TypeInner::Vector { size: naga::VectorSize::Quad, scalar: Scalar::F32 } }, Span::UNDEFINED);
     for entry in 0..module.entry_points.len() {
         if module.entry_points[entry].stage != naga::ShaderStage::Fragment { continue; }
         let mut shader = core::mem::take(&mut module.entry_points[entry].function);
         let mut wrapper = naga::Function { arguments: shader.arguments.clone(), ..Default::default() };
-        let sample_index = wrapper.arguments.iter().position(|argument| argument.binding == Some(Binding::BuiltIn(BuiltIn::SampleIndex)))
+        wrapper.arguments.retain(|arg| !is_position(arg));
+        let sample_index = if !per_sample { 0 } else { wrapper.arguments.iter().position(|argument| argument.binding == Some(Binding::BuiltIn(BuiltIn::SampleIndex)))
             .unwrap_or_else(|| {
                 wrapper.arguments.push(naga::FunctionArgument { name: None, ty: uint, binding: Some(Binding::BuiltIn(BuiltIn::SampleIndex)) });
                 wrapper.arguments.len() - 1
-            });
+            }) };
         let inputs: Vec<_> = (0..wrapper.arguments.len())
             .map(|index| append(&mut wrapper, Expression::FunctionArgument(index as u32))).collect();
         let one = append(&mut wrapper, Expression::Literal(Literal::U32(1)));
         let zero = append(&mut wrapper, Expression::Literal(Literal::U32(0)));
         let half = append(&mut wrapper, Expression::Literal(Literal::F32(0.5)));
         let quarter = append(&mut wrapper, Expression::Literal(Literal::F32(0.25)));
-        let positions = shader.arguments.iter().any(|argument| matches!(argument.binding, Some(Binding::BuiltIn(BuiltIn::Position { .. }))))
+        let positions = shader.arguments.iter().any(|argument| is_position(argument) || matches!(argument.binding, Some(Binding::BuiltIn(BuiltIn::Position { .. }))))
             .then(|| [[0.375, 0.875, 0.125, 0.625], [0.125, 0.375, 0.625, 0.875]]
                 .map(|axis| axis.map(|offset| append(&mut wrapper, Expression::Literal(Literal::F32(offset))))));
+        let coverage = coverage.map(|mask| append(&mut wrapper, Expression::Literal(Literal::U32(mask))));
+        let thresholds = (four && !per_sample).then(|| [(0.125, 1), (0.375, 3), (0.625, 7), (0.875, 15)].map(|(t, bits)| (
+            append(&mut wrapper, Expression::Literal(Literal::F32(t))),
+            append(&mut wrapper, Expression::Literal(Literal::U32(bits))),
+        )));
         let first = wrapper.expressions.len();
-        let bit = binary(&mut wrapper, naga::BinaryOperator::ShiftLeft, one, inputs[sample_index]);
+        let bit = if per_sample {
+            binary(&mut wrapper, naga::BinaryOperator::ShiftLeft, one, inputs[sample_index])
+        } else { zero };
         let mut args = Vec::with_capacity(shader.arguments.len());
-        for (argument, input) in shader.arguments.iter_mut().zip(&inputs) {
+        let mut supplied = inputs.iter();
+        for argument in &mut shader.arguments {
+            if is_position(argument) {
+                argument.binding = None;
+                let components = positions.unwrap().into_iter().map(|offsets| {
+                    let axis = append(&mut wrapper, Expression::Compose { ty: float4, components: Vec::from(offsets) });
+                    append(&mut wrapper, Expression::Access { base: axis, index: inputs[sample_index] })
+                }).collect();
+                args.push(append(&mut wrapper, Expression::Compose { ty: argument.ty, components }));
+                continue;
+            }
+            let input = supplied.next().unwrap();
             let value = match argument.binding.take() {
-                Some(Binding::BuiltIn(BuiltIn::SampleMask)) => binary(&mut wrapper, naga::BinaryOperator::And, *input, bit),
-                Some(Binding::BuiltIn(BuiltIn::Position { .. })) =>
+                Some(Binding::BuiltIn(BuiltIn::SampleMask)) if per_sample => binary(&mut wrapper, naga::BinaryOperator::And, *input, bit),
+                Some(Binding::BuiltIn(BuiltIn::Position { .. })) if per_sample =>
                     sample_position(&mut wrapper, float4, *input, inputs[sample_index], positions.unwrap()),
                 _ => *input,
             };
@@ -136,6 +197,14 @@ pub fn per_sample(module: &mut naga::Module, alpha_to_coverage: bool) -> Result<
         }
         emit(&mut wrapper, first);
 
+        if let Some(mask) = coverage.filter(|_| per_sample) {
+            let first = wrapper.expressions.len();
+            let enabled = binary(&mut wrapper, naga::BinaryOperator::And, bit, mask);
+            let disabled = binary(&mut wrapper, naga::BinaryOperator::Equal, enabled, zero);
+            emit(&mut wrapper, first);
+            wrapper.body.push(Statement::If { condition: disabled,
+                accept: Block::from_vec(vec![Statement::Kill]), reject: Block::new() }, Span::UNDEFINED);
+        }
         let (mut members, span, single) = match &mut shader.result {
             Some(result) => match result.binding.take() {
                 Some(binding) => (Vec::from([naga::StructMember { name: None, ty: result.ty, binding: Some(binding), offset: 0 }]),
@@ -151,6 +220,13 @@ pub fn per_sample(module: &mut naga::Module, alpha_to_coverage: bool) -> Result<
         let shader = module.functions.append(shader, Span::UNDEFINED);
         let result = returns_value.then(|| append(&mut wrapper, Expression::CallResult(shader)));
         wrapper.body.push(Statement::Call { function: shader, arguments: args, result }, Span::UNDEFINED);
+        // Attachmentless replay records the sample index in its coverage
+        // buffer. There is no color pass to consume a synthesized mask.
+        if replay && !returns_value {
+            wrapper.body.push(Statement::Return { value: None }, Span::UNDEFINED);
+            module.entry_points[entry].function = wrapper;
+            continue;
+        }
         let first = wrapper.expressions.len();
         let mut values: Vec<_> = result.into_iter().flat_map(|value| (0..members.len()).map(move |index| (index, value)))
             .map(|(index, value)| if single { value } else { access(&mut wrapper, value, index as u32) }).collect();
@@ -164,11 +240,21 @@ pub fn per_sample(module: &mut naga::Module, alpha_to_coverage: bool) -> Result<
                     // WebGPU prohibits native alpha-to-coverage with a shader mask. Vulkan allows
                     // a proportional coverage mapping, so divide the alpha interval into four thresholds.
                     let alpha = access(&mut wrapper, values[color], 3);
-                    let sample = append(&mut wrapper, Expression::As { expr: inputs[sample_index], kind: ScalarKind::Float, convert: Some(4) });
-                    let midpoint = binary(&mut wrapper, naga::BinaryOperator::Add, sample, half);
-                    let threshold = binary(&mut wrapper, naga::BinaryOperator::Multiply, midpoint, quarter);
-                    let covered = binary(&mut wrapper, naga::BinaryOperator::GreaterEqual, alpha, threshold);
-                    mask = append(&mut wrapper, Expression::Select { condition: covered, accept: mask, reject: zero });
+                    if !per_sample && !four {
+                        let covered = binary(&mut wrapper, naga::BinaryOperator::GreaterEqual, alpha, half);
+                        mask = append(&mut wrapper, Expression::Select { condition: covered, accept: one, reject: zero });
+                    } else if let Some(thresholds) = thresholds {
+                        for (threshold, bits) in thresholds {
+                            let covered = binary(&mut wrapper, naga::BinaryOperator::GreaterEqual, alpha, threshold);
+                            mask = append(&mut wrapper, Expression::Select { condition: covered, accept: bits, reject: mask });
+                        }
+                    } else {
+                        let sample = append(&mut wrapper, Expression::As { expr: inputs[sample_index], kind: ScalarKind::Float, convert: Some(4) });
+                        let midpoint = binary(&mut wrapper, naga::BinaryOperator::Add, sample, half);
+                        let threshold = binary(&mut wrapper, naga::BinaryOperator::Multiply, midpoint, quarter);
+                        let covered = binary(&mut wrapper, naga::BinaryOperator::GreaterEqual, alpha, threshold);
+                        mask = append(&mut wrapper, Expression::Select { condition: covered, accept: mask, reject: zero });
+                    }
                 }
             }
         }

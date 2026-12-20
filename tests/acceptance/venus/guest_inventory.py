@@ -94,6 +94,54 @@ def capture(path):
                                   "sha256": hashlib.sha256(data).hexdigest()}
 
 
+# vulkaninfo can print the aggregate core properties instead of the
+# individual structures. Only join known equivalent members.
+PROMOTED_PROPERTIES = {
+    "VkPhysicalDevice" + name + "Properties": "VkPhysicalDeviceVulkan" + version + "Properties"
+    for version, names in [
+        ("11", ("Maintenance3", "Multiview", "Subgroup")),
+        ("12", ("DescriptorIndexing", "FloatControls")),
+        ("13", ("SubgroupSizeControl",)),
+        ("14", ("PushDescriptor",)),
+    ]
+    for name in names
+}
+
+
+def attach_format_choices(rows, driver):
+    """Combine measured format bits without treating missing queries as false."""
+    def record(key, groups, require_all):
+        if key not in rows:
+            return
+        lines, results = set(), {}
+        for name, keys in groups.items():
+            values = []
+            for member in keys:
+                row = rows.get(member, {})
+                values.append((row.get("mesa") or {}).get(driver))
+                source = (row.get("evidence") or {}).get(driver)
+                if source:
+                    lines.add(source["queryLines"])
+            if not values or None in values:
+                return
+            results[name] = all(values) if not require_all else any(values)
+        row = rows[key]
+        row["mesa"] = {**(row["mesa"] or {}), driver: all(results.values()) if require_all else any(results.values())}
+        row["evidence"] = {**(row["evidence"] or {}), driver: {
+            "queryLines": sorted(lines), "choices": results, "cases": {}}}
+
+    families = {family: [key for key, row in rows.items() if key.startswith("format/") and
+                         any(rule.get("table") == "formats-mandatory-features-" + family
+                             for rule in row.get("requirements", []))]
+                for family in ("bcn", "etc", "astc")}
+    record("format/compression-family", families, require_all=False)
+    depth = {"depth": ("X8_D24_UNORM_PACK32", "D32_SFLOAT"),
+             "depthStencil": ("D24_UNORM_S8_UINT", "D32_SFLOAT_S8_UINT")}
+    record("format/depth-alternatives", {
+        group: [f"format/VK_FORMAT_{name}/optimalTilingFeatures/VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT"
+                for name in names] for group, names in depth.items()}, require_all=True)
+
+
 def attach_baseline(path, rows, aliases):
     summary_text, summary_file = capture(path / "baseline.json")
     baseline = json.loads(summary_text)
@@ -188,7 +236,13 @@ def attach_baseline(path, rows, aliases):
                     struct, field = "VkPhysicalDeviceLimits", field[1:]
                 elif field[0] == "sparseProperties":
                     struct, field = "VkPhysicalDeviceSparseProperties", field[1:]
-                value, line = measured(by_type.get(struct, {}).get(field[0]))
+                entry = by_type.get(struct, {}).get(field[0])
+                if entry is None and struct in PROMOTED_PROPERTIES:
+                    member = field[0]
+                    if struct == "VkPhysicalDeviceSubgroupProperties" and member != "subgroupSize":
+                        member = "subgroup" + member[0].upper() + member[1:]
+                    entry = by_type.get(PROMOTED_PROPERTIES[struct], {}).get(member)
+                value, line = measured(entry)
             elif kind == "queue" and queues:
                 value, line = queues, named["VkQueueFamilyProperties"]["line"]
             elif kind == "memory" and all(memory.values()):
@@ -226,4 +280,5 @@ def attach_baseline(path, rows, aliases):
                 if row["evidence"] is None:
                     row["evidence"] = {}
                 row["evidence"][driver] = {"queryLines": line, "cases": related}
+        attach_format_choices(rows, driver)
     return run

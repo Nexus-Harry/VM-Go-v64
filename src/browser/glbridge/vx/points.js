@@ -4,8 +4,6 @@
 (function(global) {
     "use strict";
 
-    const MAX_POINT_SIZE = 64;
-    const POINT_GRANULARITY = 1 / 16;
     const pointRasterization = `
 struct PointParams {
     draw: vec4u,
@@ -20,8 +18,9 @@ fn point_corner(i: u32) -> vec2f {
 fn point_position(center: vec4f, size: f32, corner: vec2f, params: PointParams) -> vec4f {
     if (!(center.w > 0.0 && all(abs(center.xy) <= vec2f(center.w)) &&
             center.z >= 0.0 && center.z <= center.w)) { return vec4f(2, 2, 2, 1); }
-    let pixels = clamp(round(size / ${POINT_GRANULARITY}) * ${POINT_GRANULARITY},
-        1.0, ${MAX_POINT_SIZE}.0);
+    let max_size = max(64.0, params.extent.w);
+    let step = select(0.0625, 0.125, max_size > 64.0);
+    let pixels = clamp(round(size / step) * step, 1.0, max_size);
     let window = params.viewport.xy + (0.5 * center.xy / center.w + vec2f(0.5)) * params.viewport.zw;
     let xy = ((window + (corner - vec2f(0.5)) * pixels) / params.extent.xy * 2.0 - vec2f(1.0)) * center.w;
     return vec4f(xy, center.z, center.w);

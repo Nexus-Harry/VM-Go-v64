@@ -328,7 +328,8 @@ function reads(body, self, counts, indent, name)
             if(fn === "vn_encode_array_size")
             {
                 const v = "n" + (serial++);
-                emit("const " + v + " = r.size();");
+                const limit = name === "vn_encode_vkCopyImageToMemoryMESA" ? "MAX_IMAGE_COPY_BYTES" : "";
+                emit("const " + v + " = r.size(" + limit + ");");
                 counts.set(s.args[1], v);
                 // Retain the output capacity where the renderer fills a raw
                 // primitive array, whose request carries no element values.
@@ -409,7 +410,8 @@ function reads(body, self, counts, indent, name)
             {
                 const target = js_value(s.cond, self);
                 const v = "n" + (serial++);
-                emit("const " + v + " = r.size();");
+                const limit = name === "vn_encode_VkMemoryToImageCopyMESA_self" && target === "o.pData" ? "MAX_IMAGE_COPY_BYTES" : "";
+                emit("const " + v + " = r.size(" + limit + ");");
                 const size_call = first(s.then);
                 counts.set(size_call.args[1], v);
                 emit("if(" + v + ")");

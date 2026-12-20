@@ -6,12 +6,14 @@
 // semaphores and fence signal. One renderer queue runs everything in order,
 // so binary semaphores need no wait.
 
-import { bind_address_space } from "./venus_address.js";
+import { bind_address_space, publish_address_space } from "./venus_address.js";
 import { VX } from "../renderer_protocol.js";
 import { VK_SUCCESS, VK_NOT_READY, VK_TIMEOUT, VK_EVENT_SET, VK_EVENT_RESET, VK_ERROR_FEATURE_NOT_PRESENT,
-    REMAINING, QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM, DESCRIPTOR_INLINE_UNIFORM_BLOCK } from "./venus_device_info.js";
-import { lo, hi, range_size } from "./venus_vk_resources.js";
+    FORMATS, REMAINING, QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM, DESCRIPTOR_INLINE_UNIFORM_BLOCK, texel_buffer_bytes,
+    ycbcr_planes, ycbcr_plane_bytes } from "./venus_device_info.js";
+import { lo, hi, range_size, subresource_layout } from "./venus_vk_resources.js";
 import { track_host_copy_layout } from "./venus_vk_host_copy.js";
+import { write_descriptor } from "./venus_vk_pipeline.js";
 
 const STYPE_SEMAPHORE_TYPE_CREATE_INFO = 1000207002;
 const STYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO = 1000207003;
@@ -20,6 +22,7 @@ const SEMAPHORE_WAIT_ANY = 1;
 const FENCE_CREATE_SIGNALED = 1;
 const QUERY_RESULT_64 = 1, QUERY_RESULT_WAIT = 2, QUERY_RESULT_WITH_AVAILABILITY = 4;
 const QUERY_TYPE_OCCLUSION = 0;
+const QUERY_TYPE_TIMESTAMP = 2;
 const QUERY_CONTROL_PRECISE = 1;
 
 function query_state(pool)
@@ -356,6 +359,7 @@ export const COMMAND_HANDLERS = {
         const values = info.queryType === QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM ? 2 : 1;
         const pool = { type: "query_pool", query_type: info.queryType, count, values, rid: vk.new_rid(),
             memory: { rid: vk.new_rid(), size: count * 8 * values }, results: new Float64Array(count * values), available: new Uint8Array(count) };
+        if(info.queryType === QUERY_TYPE_TIMESTAMP && vk.experimental_gpu_timestamps) pool.result_words = new Uint32Array(count * 2);
         vk.vx.command(VX.MEMORY_CREATE, [pool.memory.rid, count * 8 * values, 0]);
         vk.vx.command(VX.QUERY_POOL_CREATE, [pool.rid, info.queryType, count]);
         ctx.objects.set(a.pQueryPool, pool);
@@ -399,7 +403,15 @@ export const COMMAND_HANDLERS = {
                     }
                     else if(offset + 4 <= out.length) view.setUint32(offset, Math.min(v, 0xFFFFFFFF), true);
                 };
-                if(available) for(let k = 0; k < values; k++) write(at + k * width, pool.results[q * values + k]);
+                if(available && pool.result_words)
+                {
+                    if(at + width <= out.length)
+                    {
+                        view.setUint32(at, pool.result_words[q * 2], true);
+                        if(width === 8) view.setUint32(at + 4, pool.result_words[q * 2 + 1], true);
+                    }
+                }
+                else if(available) for(let k = 0; k < values; k++) write(at + k * width, pool.results[q * values + k]);
                 if(a.flags & QUERY_RESULT_WITH_AVAILABILITY) write(at + values * width, available ? 1 : 0);
             }
             a.pData = out;
@@ -429,6 +441,7 @@ const f32_bits = v => new Uint32Array(new Float32Array([v]).buffer)[0];
 // VkDescriptorType
 const UNIFORM_BUFFER = 6, STORAGE_BUFFER = 7, UNIFORM_BUFFER_DYNAMIC = 8, STORAGE_BUFFER_DYNAMIC = 9;
 const STORAGE_IMAGE = 3;
+const UNIFORM_TEXEL_BUFFER = 4, STORAGE_TEXEL_BUFFER = 5;
 
 /** A command buffer's state as its commands are translated */
 export function command_state()
@@ -438,6 +451,8 @@ export function command_state()
         pass: null,
         // the bound descriptor sets, by bind point: group -> resolved storage ranges
         sets: [new Map(), new Map()],
+        set_layouts: [new Map(), new Map()],
+        push_sets: [new Map(), new Map()],
         // the transform feedback buffers: [memory, offset, size] by binding
         xfb: [],
     };
@@ -449,6 +464,7 @@ export function command_state()
  * ones keep what is there) and clear values
  */
 // VkRenderingFlagBits
+const RENDERING_SUSPENDING = 2;
 const RENDERING_RESUMING = 4;
 // VkAttachmentLoadOp, VkAttachmentStoreOp
 const LOAD_OP_LOAD = 0, STORE_OP_STORE = 0;
@@ -468,6 +484,7 @@ function begin_rendering(vk, ctx, info, p)
     // (Venus encodes each VkClearValue as a color: a depth clear is its bits)
     const bits = c => c && c.color ? Array.from(c.color.uint32 || c.color.int32 || [0, 0, 0, 0], x => x >>> 0) : [0, 0, 0, 0];
     const resuming = info.flags & RENDERING_RESUMING;
+    const suspending = info.flags & RENDERING_SUSPENDING;
     let size = null;
     const view = id => {
         const v = id ? ctx.objects.get(id) : null;
@@ -477,8 +494,9 @@ function begin_rendering(vk, ctx, info, p)
     const colors = (info.pColorAttachments || []).map(c => {
         const v = view(c.imageView);
         if(!v) return null;
-        const resolve = c.resolveMode && c.resolveImageView ? (ctx.objects.get(c.resolveImageView) || { rid: 0 }).rid : 0;
-        return { view: v.rid, load: resuming ? LOAD_OP_LOAD : c.loadOp, store: c.storeOp, clear: bits(c.clearValue), resolve, format: v.format };
+        const resolve = !suspending && c.resolveMode && c.resolveImageView ? ctx.objects.get(c.resolveImageView)?.rid || 0 : 0;
+        return { view: v.rid, load: resuming ? LOAD_OP_LOAD : c.loadOp, store: suspending ? STORE_OP_STORE : c.storeOp,
+            clear: bits(c.clearValue), resolve, format: v.format };
     });
     let depth = null;
     const d = info.pDepthAttachment && view(info.pDepthAttachment.imageView) ? info.pDepthAttachment : null;
@@ -487,10 +505,10 @@ function begin_rendering(vk, ctx, info, p)
     {
         const v = ctx.objects.get((d || st).imageView);
         // (the depth and stencil resolved, sample zero, into the resolve views)
-        const resolve_of = a => a && a.resolveMode && a.resolveImageView ? (ctx.objects.get(a.resolveImageView) || { rid: 0 }).rid : 0;
+        const resolve_of = a => !suspending && a && a.resolveMode && a.resolveImageView ? ctx.objects.get(a.resolveImageView)?.rid || 0 : 0;
         const resolve = resolve_of(d) || resolve_of(st);
-        depth = { view: v.rid, load: d && !resuming ? d.loadOp : LOAD_OP_LOAD, store: d ? d.storeOp : STORE_OP_STORE,
-            stencil_load: st && !resuming ? st.loadOp : LOAD_OP_LOAD, stencil_store: st ? st.storeOp : STORE_OP_STORE,
+        depth = { view: v.rid, load: d && !resuming ? d.loadOp : LOAD_OP_LOAD, store: d && !suspending ? d.storeOp : STORE_OP_STORE,
+            stencil_load: st && !resuming ? st.loadOp : LOAD_OP_LOAD, stencil_store: st && !suspending ? st.storeOp : STORE_OP_STORE,
             depth_read_only: !d || depth_read_only(d.imageLayout), stencil_read_only: !st || stencil_read_only(st.imageLayout),
             clear_depth: d ? new Float32Array(new Uint32Array([bits(d.clearValue)[0]]).buffer)[0] : 1,
             clear_stencil: st ? bits(st.clearValue)[1] : 0, format: v.format,
@@ -498,9 +516,11 @@ function begin_rendering(vk, ctx, info, p)
     }
     const area = info.renderArea;
     const width = size ? size.width : area.offset.x + area.extent.width, height = size ? size.height : area.offset.y + area.extent.height;
+    const render_area = [area.offset.x, area.offset.y, area.extent.width, area.extent.height];
     const occlusion = p.occlusion ? p.occlusion.rid : 0;
-    vk.vx.command(VX.BEGIN_PASS, [], new TextEncoder().encode(JSON.stringify({ colors, depth, width, height, occlusion,
-        precise_occlusion: p.precise_occlusion || undefined, view_mask: info.viewMask })));
+    vk.vx.command(VX.BEGIN_PASS, [], new TextEncoder().encode(JSON.stringify({ colors, depth, width, height, render_area, occlusion,
+        precise_occlusion: p.precise_occlusion || undefined, split_attachments: !!(suspending || resuming || vk.experimental_descriptors),
+        layers: info.layerCount, view_mask: info.viewMask })));
 }
 
 function begin_subpass(vk, ctx, p)
@@ -544,8 +564,11 @@ function begin_subpass(vk, ctx, p)
         else p.used.add(r.attachment);
     }
     const occlusion = p.occlusion ? p.occlusion.rid : 0;
+    const area = p.area;
+    const render_area = [area.offset.x, area.offset.y, area.extent.width, area.extent.height];
     vk.vx.command(VX.BEGIN_PASS, [], new TextEncoder().encode(JSON.stringify({ colors, depth, width: fb.width, height: fb.height, occlusion,
-        precise_occlusion: p.precise_occlusion || undefined, view_mask })));
+        render_area, precise_occlusion: p.precise_occlusion || undefined, split_attachments: vk.experimental_descriptors || undefined,
+        layers: fb.layers, view_mask })));
 }
 
 /**
@@ -562,7 +585,8 @@ function bind_set(vk, ctx, bind_point, group, set, dynamic, inline_uniforms, add
     for(const key of keys)
     {
         const d = set.descriptors.get(key);
-        const binding = Math.floor(key / 1024), element = key % 1024;
+        const guest = Math.floor(key / 1024), element = key % 1024;
+        const binding = set.layout?.slots?.get(guest) ?? guest;
         let rid = 0, sampler = 0, offset = 0, size = 0;
         if(d.type === DESCRIPTOR_INLINE_UNIFORM_BLOCK)
         {
@@ -594,6 +618,19 @@ function bind_set(vk, ctx, bind_point, group, set, dynamic, inline_uniforms, add
             if(address_bindings && buffer.memory.address_device)
                 address_bindings.push({ binding, element, type: d.type, memory: buffer.memory, offset, size });
         }
+        else if(vk.experimental_texel_buffers && (d.type === UNIFORM_TEXEL_BUFFER || d.type === STORAGE_TEXEL_BUFFER))
+        {
+            const view = ctx.objects.get(d.texel), buffer = view && ctx.objects.get(view.buffer);
+            const writable = d.type === STORAGE_TEXEL_BUFFER;
+            const texel = view && texel_buffer_bytes(view.format, writable);
+            const required_usage = writable ? 8 : 4;
+            if(!buffer?.memory || !texel || !((view.usage ?? buffer.usage) & required_usage)) continue;
+            rid = buffer.memory.rid;
+            sampler = view.format;
+            offset = buffer.offset + view.offset;
+            size = Math.floor(range_size(buffer, view.offset, view.range) / texel) * texel;
+            if(writable) storage.push([buffer.memory, offset, size]);
+        }
         else
         {
             const view = d.view ? ctx.objects.get(d.view) : null, s = d.sampler ? ctx.objects.get(d.sampler) : null;
@@ -604,6 +641,49 @@ function bind_set(vk, ctx, bind_point, group, set, dynamic, inline_uniforms, add
     }
     vk.vx.command(VX.SET_BIND_GROUP, [group | bind_point << 16, words.length / 8, ...words]);
     return storage;
+}
+
+function compatible_for_set(a, b, group)
+{
+    if(a === b) return true;
+    if(!a || !b || a.push_ranges !== b.push_ranges || a.independent_sets !== b.independent_sets) return false;
+    if(a.set_layouts.length <= group || b.set_layouts.length <= group) return false;
+    for(let i = 0; i <= group; i++)
+    {
+        if(a.set_layouts[i]?.key !== b.set_layouts[i]?.key) return false;
+    }
+    return true;
+}
+
+function disturb_descriptor_sets(vk, cb, point, group, layout)
+{
+    const layouts = cb.set_layouts[point], previous = layouts.get(group);
+    const replace = previous && !compatible_for_set(previous, layout, group);
+    for(const [bound, bound_layout] of layouts)
+    {
+        if(bound < group && !compatible_for_set(bound_layout, layout, bound) || bound > group && replace)
+        {
+            layouts.delete(bound);
+            cb.push_sets[point].delete(bound);
+            cb.sets[point].delete(bound);
+            (point ? cb.address_sets : cb.graphics_address_sets)?.delete(bound);
+            vk.vx.command(VX.SET_BIND_GROUP, [bound | point << 16, 0]);
+        }
+    }
+    if(replace) cb.push_sets[point].delete(group);
+    layouts.set(group, layout);
+}
+
+function bind_descriptor_state(vk, ctx, cb, point, group, set, dynamic, inline_uniforms)
+{
+    const addresses = vk.experimental_address ? [] : null;
+    const storage = bind_set(vk, ctx, point, group, set, dynamic, inline_uniforms, addresses);
+    cb.sets[point].set(group, storage);
+    if(addresses)
+    {
+        const sets = point ? (cb.address_sets ??= new Map()) : (cb.graphics_address_sets ??= new Map());
+        sets.set(group, addresses);
+    }
 }
 
 /**
@@ -623,9 +703,72 @@ export function translate(vk, ctx, commands, state)
         if(!ranges) state.written.set(memory, ranges = []);
         ranges.push([offset, offset + size]);
     };
+    const write_rows = (memory, offset, pitch, bytes, rows) => {
+        if(!memory.host_visible || pitch === bytes) write(memory, offset, (rows - 1) * pitch + bytes);
+        else for(let row = 0; row < rows; row++) write(memory, offset + row * pitch, bytes);
+    };
+    const linear = img => img.tiling === 1 && img.memory && !img.memory.resource_id && img.layout;
+    const transfer_texel = (img, aspect) => img.layout?.planes ? ycbcr_plane_bytes(img.format, aspect) : img.texel_bytes;
+    const image_row = (img, subresource, slice, at) => {
+        const layer = img.image_type === 2 ? 0 : slice;
+        const z = at.z + (img.image_type === 2 ? slice : 0);
+        const layout = subresource_layout(img.layout, subresource.aspectMask, subresource.mipLevel, subresource.baseArrayLayer + layer);
+        const texel = transfer_texel(img, subresource.aspectMask);
+        return [img.memory, img.offset + layout.offset + z * layout.depthPitch + at.y * layout.rowPitch + at.x * texel, layout.rowPitch];
+    };
+    const copy_rows = ([src, from, src_pitch], [dst, to, dst_pitch], bytes, rows) => {
+        vx.command(VX.COPY_BUFFER_ROWS, [src.rid, lo(from), hi(from), dst.rid, lo(to), hi(to), bytes, rows, src_pitch, dst_pitch]);
+        write_rows(dst, to, dst_pitch, bytes, rows);
+    };
+    // A transfer-only linear image is backed by the guest's mapped bytes.
+    // Use its WebGPU texture for image operations and synchronize both directions in GPU order.
+    const sync_linear = (img, upload, range = {}) => {
+        const backing = img.transfer_layout || (img.tiling === 1 && img.layout);
+        if(!backing || !img.memory || img.memory.resource_id) return;
+        const transfer = (layout, aspect, mip, layer, layers, width, height, texel) => {
+            const offset = img.offset + layout.offset;
+            const depth = Math.max(1, img.depth >> mip);
+            vx.command(VX.COPY_BUFFER_IMAGE, [Number(upload), img.memory.rid, lo(offset), hi(offset),
+                layout.rowPitch / texel, height, img.rid, aspect, mip, layer, layers, 0, 0, 0, width, height, depth]);
+            if(!upload) write_rows(img.memory, offset, layout.rowPitch, width * texel, height * layers * depth);
+        };
+        if(backing.planes)
+        {
+            for(const plane of backing.planes) transfer(plane, plane.aspect, 0, 0, 1, plane.width, plane.height, plane.texel);
+            return;
+        }
+        const { aspectMask = 1, baseMipLevel = 0, levelCount = img.mips, baseArrayLayer = 0, layerCount = img.layers } = range;
+        const mips = levelCount === REMAINING ? img.mips - baseMipLevel : levelCount;
+        const layers = layerCount === REMAINING ? img.layers - baseArrayLayer : layerCount;
+        for(let mip = baseMipLevel; mip < baseMipLevel + mips; mip++)
+        {
+            const layout = subresource_layout(backing, aspectMask, mip, baseArrayLayer);
+            transfer(layout, aspectMask, mip, baseArrayLayer, layers, Math.max(1, img.width >> mip),
+                Math.max(1, img.height >> mip), img.texel_bytes);
+        }
+    };
     const cb = state.cb || (state.cb = command_state());
+    // WebGPU queries live inside a single render pass. Split an enclosing
+    // Vulkan query at each pass boundary and add subsequent results on GPU.
+    const prepare_queries = from => {
+        if(cb.outer_query)
+        {
+            cb.pass.occlusion = cb.outer_query.pool;
+            cb.pass.precise_occlusion = cb.outer_query.precise;
+        }
+        else scan_occlusion(ctx, commands, from, state.precise_occlusion, cb.pass);
+    };
+    const begin_segment = () => {
+        const q = cb.outer_query;
+        if(q) vx.command(VX.BEGIN_QUERY, [q.pool.rid, q.index]);
+    };
+    const end_segment = () => {
+        const q = cb.outer_query;
+        if(q) vx.command(VX.END_QUERY, [q.pool.rid, q.index, q.pool.memory.rid, q.segments++ ? 1 : 0]);
+    };
     /** before a draw or dispatch: the storage buffers of the bound sets are the GPU's to write */
     const storage_writes = bind_point => {
+        if(bind_point === 0 && cb.graphics_address_pipeline) bind_address_space(vk, ctx, cb.graphics_address_pipeline, cb, write);
         for(const ranges of cb.sets[bind_point].values())
         {
             for(const [memory, offset, size] of ranges) write(memory, offset, size);
@@ -658,22 +801,27 @@ export function translate(vk, ctx, commands, state)
                     while(views && views.sType !== 1000108003) views = views.pNext;
                     attachments = views?.pAttachments || [];
                 }
-                cb.pass = { pass, framebuffer, attachments, subpass: 0, clears: info.pClearValues || [], used: new Set() };
-                scan_occlusion(ctx, commands, index + 1, state.precise_occlusion, cb.pass);
+                cb.pass = { pass, framebuffer, attachments, area: info.renderArea, subpass: 0, clears: info.pClearValues || [], used: new Set() };
+                prepare_queries(index + 1);
                 begin_subpass(vk, ctx, cb.pass);
+                begin_segment();
                 break;
             }
             case "vkCmdNextSubpass":
             case "vkCmdNextSubpass2":
                 if(!cb.pass) break;
+                end_segment();
                 vx.command(VX.END_PASS, []);
                 cb.pass.subpass++;
                 begin_subpass(vk, ctx, cb.pass);
+                begin_segment();
                 break;
             case "vkCmdEndRenderPass":
             case "vkCmdEndRenderPass2":
                 if(!cb.pass) break;
+                end_segment();
                 vx.command(VX.END_PASS, []);
+                publish_address_space(vk, cb);
                 cb.pass = null;
                 break;
             // Dynamic rendering (VK_KHR_dynamic_rendering)
@@ -681,21 +829,29 @@ export function translate(vk, ctx, commands, state)
             {
                 const info = a.pRenderingInfo;
                 if(!info) break;
-                cb.pass = { dynamic: true, view_mask: info.viewMask };
-                scan_occlusion(ctx, commands, index + 1, state.precise_occlusion, cb.pass);
+                cb.pass = { dynamic: true, layers: info.layerCount, view_mask: info.viewMask };
+                prepare_queries(index + 1);
                 begin_rendering(vk, ctx, info, cb.pass);
+                begin_segment();
                 break;
             }
             case "vkCmdEndRendering":
                 if(!cb.pass) break;
+                end_segment();
                 vx.command(VX.END_PASS, []);
+                publish_address_space(vk, cb);
                 cb.pass = null;
+                break;
+            case "vkCmdSetRenderingAttachmentLocations":
+            case "vkCmdSetRenderingInputAttachmentIndices":
+                // A valid draw uses a pipeline with matching locations and input indices.
+                // The pipeline remaps fragment outputs and input descriptors already name the views.
                 break;
             case "vkCmdClearAttachments":
             {
                 const attachments = (a.pAttachments || []).map(c => ({ aspect: c.aspectMask, index: c.colorAttachment,
                     clear: Array.from(c.clearValue.color.uint32 || c.clearValue.color.int32 || [0, 0, 0, 0], x => x >>> 0) }));
-                const rects = (a.pRects || []).map(r => ({ x: r.rect.offset.x, y: r.rect.offset.y, width: r.rect.extent.width, height: r.rect.extent.height }));
+                const rects = (a.pRects || []).map(r => ({ first: r.baseArrayLayer, layers: r.layerCount, x: r.rect.offset.x, y: r.rect.offset.y, width: r.rect.extent.width, height: r.rect.extent.height }));
                 vx.command(VX.CLEAR_ATTACHMENTS, [], new TextEncoder().encode(JSON.stringify({ attachments, rects })));
                 break;
             }
@@ -707,7 +863,8 @@ export function translate(vk, ctx, commands, state)
                 if(pipeline)
                 {
                     if(pipeline.bind_point === 1) cb.address_pipeline = pipeline.address_device ? pipeline : null;
-                    vx.command(VX.BIND_PIPELINE, [pipeline.rid]);
+                    else cb.graphics_address_pipeline = pipeline.address_device ? pipeline : null;
+                    if(!pipeline.address_deferred) vx.command(VX.BIND_PIPELINE, [pipeline.rid]);
                 }
                 break;
             }
@@ -722,15 +879,33 @@ export function translate(vk, ctx, commands, state)
                     const mine = dynamic.slice(0, count);
                     dynamic = dynamic.slice(count);
                     const group = a.firstSet + k;
-                    const address_bindings = vk.experimental_address && point === 1 ? [] : null;
-                    const storage = bind_set(vk, ctx, point, group, set, mine, state.inline_uniforms, address_bindings);
-                    cb.sets[point].set(group, storage);
-                    if(address_bindings)
+                    if(vk.experimental_push_descriptor)
                     {
-                        if(!cb.address_sets) cb.address_sets = new Map();
-                        cb.address_sets.set(group, address_bindings);
+                        const layout = a.pipeline_layout || ctx.objects.get(a.layout);
+                        if(layout) disturb_descriptor_sets(vk, cb, point, group, layout);
+                        cb.push_sets[point].delete(group);
                     }
+                    bind_descriptor_state(vk, ctx, cb, point, group, set, mine, state.inline_uniforms);
                 });
+                break;
+            }
+            case "vkCmdPushDescriptorSet":
+            {
+                if(!vk.experimental_push_descriptor) break;
+                const point = a.pipelineBindPoint === 1 ? 1 : 0;
+                const layout = a.pipeline_layout || ctx.objects.get(a.layout);
+                const set_layout = layout?.set_layouts[a.set];
+                if(!set_layout?.push) break;
+                disturb_descriptor_sets(vk, cb, point, a.set, layout);
+                const sets = cb.push_sets[point];
+                let set = sets.get(a.set);
+                if(!set)
+                {
+                    set = { layout: set_layout, descriptors: new Map(), version: 0 };
+                    sets.set(a.set, set);
+                }
+                for(const write of a.pDescriptorWrites || []) write_descriptor(set, write);
+                bind_descriptor_state(vk, ctx, cb, point, a.set, set, [], state.inline_uniforms);
                 break;
             }
             case "vkCmdBindVertexBuffers":
@@ -745,15 +920,21 @@ export function translate(vk, ctx, commands, state)
                 });
                 break;
             case "vkCmdBindIndexBuffer":
+            case "vkCmdBindIndexBuffer2":
             {
                 const place = at(ctx, a.buffer, a.offset);
                 if(!place) break;
-                const size = place[2].size - a.offset;
+                const size = range_size(place[2], a.offset, a.size ?? 2 ** 64);
                 vx.command(VX.SET_INDEX_BUFFER, [place[0].rid, lo(place[1]), hi(place[1]), lo(size), hi(size), a.indexType]);
                 break;
             }
             case "vkCmdPushConstants":
-                if(a.pValues) vx.command(VX.SET_PUSH_CONSTANTS, [a.offset, a.size], a.pValues);
+                if(a.pValues)
+                {
+                    if(vk.experimental_maintenance6)
+                        vx.command(VX.SET_STAGE_PUSH_CONSTANTS, [a.offset, a.size, a.stageFlags], a.pValues);
+                    else vx.command(VX.SET_PUSH_CONSTANTS, [a.offset, a.size], a.pValues);
+                }
                 break;
             case "vkCmdSetViewport":
             case "vkCmdSetViewportWithCount":
@@ -815,18 +996,23 @@ export function translate(vk, ctx, commands, state)
                 vx.command(VX.DRAW_INDIRECT, [place[0].rid, lo(place[1]), hi(place[1]), a.drawCount, a.stride, name === "vkCmdDrawIndexedIndirect" ? 1 : 0]);
                 break;
             }
+            case "vkCmdDispatchBase":
             case "vkCmdDispatch":
                 if(cb.address_pipeline) bind_address_space(vk, ctx, cb.address_pipeline, cb, write);
                 storage_writes(1);
-                vx.command(VX.DISPATCH, [a.groupCountX, a.groupCountY, a.groupCountZ]);
+                vx.command(VX.DISPATCH, name === "vkCmdDispatchBase" ?
+                    [a.groupCountX, a.groupCountY, a.groupCountZ, a.baseGroupX, a.baseGroupY, a.baseGroupZ] :
+                    [a.groupCountX, a.groupCountY, a.groupCountZ]);
+                publish_address_space(vk, cb);
                 break;
             case "vkCmdDispatchIndirect":
             {
-                if(cb.address_pipeline) bind_address_space(vk, ctx, cb.address_pipeline, cb, write);
                 const place = at(ctx, a.buffer, a.offset);
                 if(!place) break;
+                if(cb.address_pipeline) bind_address_space(vk, ctx, cb.address_pipeline, cb, write);
                 storage_writes(1);
                 vx.command(VX.DISPATCH_INDIRECT, [place[0].rid, lo(place[1]), hi(place[1])]);
+                publish_address_space(vk, cb);
                 break;
             }
 
@@ -871,23 +1057,45 @@ export function translate(vk, ctx, commands, state)
                 const buffer = to_image ? info.srcBuffer : info.dstBuffer;
                 const img = image(to_image ? info.dstImage : info.srcImage);
                 if(!img) break;
+                const in_buffer = linear(img);
+                if(!in_buffer) sync_linear(img, true);
                 for(const region of info.pRegions || [])
                 {
                     const place = at(ctx, buffer, region.bufferOffset);
                     if(!place) continue;
                     const s = region.imageSubresource, o = region.imageOffset, e = region.imageExtent;
                     const layers = s.layerCount === REMAINING ? img.layers - s.baseArrayLayer : s.layerCount;
+                    if(in_buffer)
+                    {
+                        const texel = transfer_texel(img, s.aspectMask);
+                        const pitch = (region.bufferRowLength || e.width) * texel;
+                        const layer_pitch = pitch * (region.bufferImageHeight || e.height);
+                        for(let layer = 0; layer < layers * e.depth; layer++)
+                        {
+                            const rows = image_row(img, s, layer, o);
+                            const buffer_rows = [place[0], place[1] + layer * layer_pitch, pitch];
+                            copy_rows(to_image ? buffer_rows : rows, to_image ? rows : buffer_rows, e.width * texel, e.height);
+                        }
+                        continue;
+                    }
                     vx.command(VX.COPY_BUFFER_IMAGE, [to_image ? 1 : 0, place[0].rid, lo(place[1]), hi(place[1]),
                         region.bufferRowLength, region.bufferImageHeight, img.rid, s.aspectMask, s.mipLevel, s.baseArrayLayer, layers,
                         o.x, o.y, o.z, e.width, e.height, e.depth]);
                     if(!to_image)
                     {
-                        // rows of the region (texels of the format's size; whole rows: a little more is no harm)
-                        const texel = s.aspectMask === 4 ? 1 : s.aspectMask === 2 && img.format === 124 ? 2 : s.aspectMask === 2 ? 4 : img.texel_bytes;
-                        const pitch = (region.bufferRowLength || e.width) * texel, rows = region.bufferImageHeight || e.height;
-                        write(place[0], place[1], pitch * rows * Math.max(layers, e.depth));
+                        // Only copied blocks are GPU writes. The host may own the
+                        // padding between rows, slices and array layers.
+                        const block = FORMATS[img.format]?.[4] || 1;
+                        const texel = ycbcr_planes(img.format) ? ycbcr_plane_bytes(img.format, s.aspectMask) :
+                            s.aspectMask === 4 ? 1 : s.aspectMask === 2 && img.format === 124 ? 2 : s.aspectMask === 2 ? 4 : img.texel_bytes;
+                        const pitch = Math.ceil((region.bufferRowLength || e.width) / block) * texel;
+                        const rows = Math.ceil(e.height / block), row_bytes = Math.ceil(e.width / block) * texel;
+                        const slice_pitch = pitch * Math.ceil((region.bufferImageHeight || e.height) / block);
+                        for(let slice = 0; slice < layers * e.depth; slice++)
+                            write_rows(place[0], place[1] + slice * slice_pitch, pitch, row_bytes, rows);
                     }
                 }
+                if(to_image && !in_buffer) sync_linear(img, false);
                 break;
             }
             case "vkCmdCopyImage":
@@ -896,6 +1104,23 @@ export function translate(vk, ctx, commands, state)
                 const info = name === "vkCmdCopyImage2" ? a.pCopyImageInfo : a;
                 const src = image(info.srcImage), dst = image(info.dstImage);
                 if(!src || !dst) break;
+                if(linear(src) && linear(dst) && (info.pRegions || []).every(r =>
+                    transfer_texel(src, r.srcSubresource.aspectMask) === transfer_texel(dst, r.dstSubresource.aspectMask)))
+                {
+                    for(const r of info.pRegions || [])
+                    {
+                        const s = r.srcSubresource, d = r.dstSubresource;
+                        const texel = transfer_texel(src, s.aspectMask);
+                        const layers = src.image_type === 2 || dst.image_type === 2 ? r.extent.depth :
+                            s.layerCount === REMAINING ? src.layers - s.baseArrayLayer : s.layerCount;
+                        for(let layer = 0; layer < layers; layer++)
+                            copy_rows(image_row(src, s, layer, r.srcOffset), image_row(dst, d, layer, r.dstOffset),
+                                r.extent.width * texel, r.extent.height);
+                    }
+                    break;
+                }
+                sync_linear(src, true);
+                sync_linear(dst, true);
                 for(const r of info.pRegions || [])
                 {
                     const s = r.srcSubresource, d = r.dstSubresource;
@@ -904,6 +1129,7 @@ export function translate(vk, ctx, commands, state)
                         dst.rid, d.aspectMask, d.mipLevel, d.baseArrayLayer, r.dstOffset.x, r.dstOffset.y, r.dstOffset.z,
                         r.extent.width, r.extent.height, r.extent.depth, layers]);
                 }
+                sync_linear(dst, false);
                 break;
             }
             case "vkCmdBlitImage":
@@ -912,6 +1138,8 @@ export function translate(vk, ctx, commands, state)
                 const info = name === "vkCmdBlitImage2" ? a.pBlitImageInfo : a;
                 const src = image(info.srcImage), dst = image(info.dstImage);
                 if(!src || !dst) break;
+                sync_linear(src, true);
+                sync_linear(dst, true);
                 for(const r of info.pRegions || [])
                 {
                     const s = r.srcSubresource, d = r.dstSubresource, so = r.srcOffsets, dof = r.dstOffsets;
@@ -920,6 +1148,7 @@ export function translate(vk, ctx, commands, state)
                         dst.rid, d.mipLevel, d.baseArrayLayer, dof[0].x, dof[0].y, dof[0].z, dof[1].x, dof[1].y, dof[1].z,
                         layers, info.filter === 1 ? 1 : 0]);
                 }
+                sync_linear(dst, false);
                 break;
             }
             case "vkCmdClearColorImage":
@@ -940,6 +1169,7 @@ export function translate(vk, ctx, commands, state)
                     const mips = r.levelCount === REMAINING ? img.mips - r.baseMipLevel : r.levelCount;
                     const layers = r.layerCount === REMAINING ? img.layers - r.baseArrayLayer : r.layerCount;
                     vx.command(VX.CLEAR_IMAGE, [img.rid, r.aspectMask, r.baseMipLevel, mips, r.baseArrayLayer, layers, ...values]);
+                    sync_linear(img, false, r);
                 }
                 break;
             }
@@ -949,13 +1179,16 @@ export function translate(vk, ctx, commands, state)
                 const info = name === "vkCmdResolveImage2" ? a.pResolveImageInfo : a;
                 const src = image(info.srcImage), dst = image(info.dstImage);
                 if(!src || !dst) break;
+                sync_linear(dst, true);
                 for(const r of info.pRegions || [])
                 {
                     const s = r.srcSubresource, d = r.dstSubresource;
                     vx.command(VX.RESOLVE_IMAGE, [src.rid, s.mipLevel, s.baseArrayLayer, r.srcOffset.x, r.srcOffset.y,
-                        dst.rid, d.mipLevel, d.baseArrayLayer, r.dstOffset.x, r.dstOffset.y, r.extent.width, r.extent.height,
+                        dst.rid, d.mipLevel, dst.image_type === 2 ? r.dstOffset.z : d.baseArrayLayer,
+                        r.dstOffset.x, r.dstOffset.y, r.extent.width, r.extent.height,
                         s.layerCount === REMAINING ? src.layers - s.baseArrayLayer : s.layerCount]);
                 }
+                sync_linear(dst, false);
                 break;
             }
             case "vkCmdExecuteCommands":
@@ -989,7 +1222,8 @@ export function translate(vk, ctx, commands, state)
                 if(pool.query_type === QUERY_TYPE_OCCLUSION)
                 {
                     if(cb.pass && cb.pass.occlusion === pool) vx.command(VX.BEGIN_QUERY, [pool.rid, a.query]);
-                    else vk.warn_once("query-outside", "an occlusion query outside of a render pass is 0");
+                    else if(!cb.pass) cb.outer_query = { pool, index: a.query, segments: 0,
+                        precise: state.precise_occlusion && !!(a.flags & QUERY_CONTROL_PRECISE) };
                 }
                 // (transform feedback's: VX counts the primitives of the draws that capture)
                 else if(pool.query_type === QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM) vx.command(VX.BEGIN_QUERY, [pool.rid, a.query]);
@@ -1005,7 +1239,11 @@ export function translate(vk, ctx, commands, state)
                 if(occlusion && cb.pass?.occlusion === pool || pool.query_type === QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM)
                     vx.command(VX.END_QUERY, [pool.rid, a.query, pool.memory.rid]);
                 else if(occlusion && !cb.pass)
-                    vx.command(VX.FILL_BUFFER, [pool.memory.rid, a.query * 8, 0, query_count * 8, 0, 0]);
+                {
+                    if(!cb.outer_query?.segments)
+                        vx.command(VX.FILL_BUFFER, [pool.memory.rid, a.query * 8, 0, query_count * 8, 0, 0]);
+                    cb.outer_query = null;
+                }
                 for(let query = a.query; query < a.query + query_count; query++) touch(pool, query);
                 break;
             }
@@ -1044,16 +1282,21 @@ export function translate(vk, ctx, commands, state)
             case "vkCmdWriteTimestamp":
             case "vkCmdWriteTimestamp2":
             {
-                // (WebGPU has no timestamps in encoders: the time the batch is made, in ns)
                 const pool = ctx.objects.get(a.queryPool);
                 if(!pool) break;
                 const query_count = view_query_count(cb.pass);
+                for(let i = 0; i < query_count; i++) touch(pool, a.query + i);
+                if(pool.result_words)
+                {
+                    vx.command(VX.WRITE_TIMESTAMP, [pool.memory.rid, a.query, query_count]);
+                    break;
+                }
+                // The legacy profile uses the batch translation clock.
                 const ns = Math.floor(vk.clock() * 1e6), bytes = new Uint8Array(8 * query_count), view = new DataView(bytes.buffer);
                 for(let i = 0; i < query_count; i++)
                 {
                     view.setUint32(i * 8, lo(ns), true);
                     view.setUint32(i * 8 + 4, hi(ns), true);
-                    touch(pool, a.query + i);
                 }
                 vx.command(VX.UPDATE_BUFFER, [pool.memory.rid, a.query * 8, 0, bytes.length], bytes);
                 break;

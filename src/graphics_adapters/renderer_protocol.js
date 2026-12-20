@@ -61,7 +61,7 @@ export const VX = {
     MEMORY_READ: 4,         // id, offset (64), length, request id: answered by a "read" message
     TEXTURE_CREATE: 5,      // id, VkFormat, VkImageType, width, height, depth, mips, layers, samples, VkImageUsageFlags, VkImageCreateFlags
     VIEW_CREATE: 6,         // id, texture, VkImageViewType, VkFormat, aspect, base mip, mips, base layer, layers, swizzle r g b a
-    SAMPLER_CREATE: 7,      // id, mag, min, mipmap, u, v, w, lod bias (f32), anisotropy (f32), compare, compare op, min lod (f32), max lod (f32), optional mirror clamp and border color
+    SAMPLER_CREATE: 7,      // id, mag, min, mipmap, u, v, w, lod bias (f32), anisotropy (f32), compare, compare op, min lod (f32), max lod (f32), optional mirror clamp, border color, LOD bias lowering, unnormalized coordinates
     BEGIN: 8,               // (a command buffer's commands follow, into one encoder)
     END: 9,                 // (submitted)
     COPY_BUFFER: 10,        // src, src offset (64), dst, dst offset (64), size (64)
@@ -79,7 +79,7 @@ export const VX = {
                             // precise_occlusion (experimental renderer probe): use exact sample counts for this pass's occlusion pool
     END_PASS: 21,
     BIND_PIPELINE: 22,      // pipeline
-    SET_BIND_GROUP: 23,     // group, count, then per descriptor: binding, element, VkDescriptorType, view or memory, sampler,
+    SET_BIND_GROUP: 23,     // group, count, then per descriptor: binding, element, VkDescriptorType, view or memory, sampler or texel VkFormat,
                             // offset (64), size
     SET_VERTEX_BUFFER: 24,  // slot, memory, offset (64), size (64)
     SET_INDEX_BUFFER: 25,   // memory, offset (64), size (64), VkIndexType
@@ -91,7 +91,7 @@ export const VX = {
     DRAW: 31,               // vertices, instances, first vertex, first instance
     DRAW_INDEXED: 32,       // indices, instances, first index, vertex offset, first instance
     DRAW_INDIRECT: 33,      // memory, offset (64), draws, stride, indexed
-    DISPATCH: 34,           // x, y, z
+    DISPATCH: 34,           // x, y, z[, baseX, baseY, baseZ]
     DISPATCH_INDIRECT: 35,  // memory, offset (64)
     CLEAR_ATTACHMENTS: 36,  // then JSON: attachments [{aspect, index, clear}], rects [{x, y, width, height}]
     QUERY_POOL_CREATE: 37,  // id, VkQueryType, count (occlusion queries: a query set)
@@ -115,6 +115,10 @@ export const VX = {
     SET_DEPTH_BIAS: 49,     // constant factor, clamp, slope factor (f32)
     COMPUTE_BARRIER: 50,    // finish the active compute pass
     SET_DYNAMIC_STATE: 51,  // VkDynamicState, its value or stencil face and operations
+    SET_STAGE_PUSH_CONSTANTS: 52, // offset, length, VkShaderStageFlags, then the bytes
+    WRITE_TIMESTAMP: 53,    // result memory, first query, query count
+    COPY_BUFFER_ROWS: 54,   // src memory/offset, dst memory/offset, row bytes, rows, src pitch, dst pitch
+    TEXTURE_COMPOSE: 55,    // id, multi-planar VkFormat, width, height, independently bound plane texture ids
 };
 
 /** GLES batch header magic: "GE10" (the GLES host's, src/gles/, docs/plan/gles-proxy-plan.md) */

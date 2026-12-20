@@ -18,6 +18,8 @@
 #include "vktest_shaders.h"
 
 int printf(const char *, ...);
+int access(const char *, int);
+int usleep(unsigned);
 void *malloc(size_t);
 void *calloc(size_t, size_t);
 void free(void *);
@@ -26,6 +28,7 @@ void *memcpy(void *, const void *, size_t);
 int memcmp(const void *, const void *, size_t);
 int strcmp(const char *, const char *);
 int fflush(void *);
+_Noreturn void _Exit(int);
 int setvbuf(void *, char *, int, size_t);
 int posix_memalign(void **, size_t, size_t);
 extern void *stdout;
@@ -60,9 +63,13 @@ static VkPolygonMode flat_polygon = VK_POLYGON_MODE_FILL;
 static VkPhysicalDeviceMemoryProperties memory_properties;
 static int failures;
 static int timeline_semaphores, address_probe, host_copy_probe, transfer_queue_probe;
-static int memory_model_probe, device_scope_probe, fragment_atomic_probe;
+static int memory_model_probe, device_scope_probe, fragment_atomic_probe, stage_ordering_probe;
+static int multi_draw_probe;
+static int connected_color_probe;
 static int sample_rate_probe;
 static int non_solid_index_probe;
+static int compute_image_atomic_probe;
+static int storage_sampling_probe;
 static int sync2_probe, separate_layouts_probe, maintenance4_probe;
 static uint32_t transfer_family;
 static VkQueue transfer_queue;
@@ -80,6 +87,36 @@ static void sprintf_like(char *out, const char *text, ...)
     out[i] = 0;
 }
 
+// Report Vulkan 1.4 requirements that a 1.2+ candidate can already query.
+// Keep these separate from the API check: both the version and the features
+// must be present on the selected physical device.
+static int check_core14_shader_features(void)
+{
+    VkPhysicalDeviceVulkan12Features f12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+    VkPhysicalDeviceVulkan11Features f11 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &f12 };
+    VkPhysicalDeviceFeatures2 f = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f11 };
+    vkGetPhysicalDeviceFeatures2(physical, &f);
+    const struct { const char *name; VkBool32 enabled; } required[] = {
+        { "shaderInt16", f.features.shaderInt16 },
+        { "shaderInt8", f12.shaderInt8 },
+        { "storageBuffer8BitAccess", f12.storageBuffer8BitAccess },
+        { "storageBuffer16BitAccess", f11.storageBuffer16BitAccess },
+        { "variablePointers", f11.variablePointers },
+        { "scalarBlockLayout", f12.scalarBlockLayout },
+        { "shaderStorageImageExtendedFormats", f.features.shaderStorageImageExtendedFormats },
+        { "shaderUniformBufferArrayDynamicIndexing", f.features.shaderUniformBufferArrayDynamicIndexing },
+        { "shaderSampledImageArrayDynamicIndexing", f.features.shaderSampledImageArrayDynamicIndexing },
+        { "shaderStorageBufferArrayDynamicIndexing", f.features.shaderStorageBufferArrayDynamicIndexing },
+        { "shaderStorageImageArrayDynamicIndexing", f.features.shaderStorageImageArrayDynamicIndexing },
+        { "shaderUniformTexelBufferArrayDynamicIndexing", f12.shaderUniformTexelBufferArrayDynamicIndexing },
+        { "shaderStorageTexelBufferArrayDynamicIndexing", f12.shaderStorageTexelBufferArrayDynamicIndexing },
+    };
+    int missing = 0;
+    for(size_t i = 0; i < sizeof required / sizeof required[0]; i++)
+        if(!required[i].enabled) { printf("VKTEST missing core14 feature %s\n", required[i].name); missing++; }
+    return missing;
+}
+
 static int setup(void)
 {
     VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "vktest", .apiVersion = requested_api };
@@ -92,11 +129,13 @@ static int setup(void)
     vkGetPhysicalDeviceProperties(physical, &props);
     printf("VKTEST device %s, Vulkan %u.%u.%u\n", props.deviceName,
         VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion), VK_API_VERSION_PATCH(props.apiVersion));
+    const int missing = requested_api >= VK_API_VERSION_1_4 && props.apiVersion >= VK_API_VERSION_1_2 && check_core14_shader_features();
     if(props.apiVersion < requested_api)
     {
         printf("VKTEST error: device API is below requested Vulkan 1.%u\n", VK_API_VERSION_MINOR(requested_api));
         return 1;
     }
+    if(missing) return 1;
     vkGetPhysicalDeviceMemoryProperties(physical, &memory_properties);
     float priority = 1;
     VkDeviceQueueCreateInfo queue_info[2] = {{ .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = 0,
@@ -135,7 +174,7 @@ static int setup(void)
     if(!extensions) return 1;
     r = vkEnumerateDeviceExtensionProperties(physical, 0, &extension_count, extensions);
     int driver_properties = props.apiVersion >= VK_API_VERSION_1_2;
-    int sync2_extension = 0, copy2_extension = 0;
+    int sync2_extension = 0, copy2_extension = 0, provoking_vertex_extension = 0;
     for(uint32_t i = 0; i < extension_count; i++)
     {
         if(!strcmp(extensions[i].extensionName, "VK_KHR_timeline_semaphore")) timeline_semaphores = 1;
@@ -143,6 +182,7 @@ static int setup(void)
         if(!strcmp(extensions[i].extensionName, "VK_KHR_driver_properties")) driver_properties = 1;
         if(!strcmp(extensions[i].extensionName, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME)) sync2_extension = 1;
         if(!strcmp(extensions[i].extensionName, VK_KHR_COPY_COMMANDS_2_EXTENSION_NAME)) copy2_extension = 1;
+        if(!strcmp(extensions[i].extensionName, VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME)) provoking_vertex_extension = 1;
     }
     free(extensions);
     CHECK(r);
@@ -203,6 +243,8 @@ static int setup(void)
     if(address_probe) { addr.pNext = chain; chain = &addr; }
     VkPhysicalDeviceVulkanMemoryModelFeatures memory_model = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES };
     if(memory_model_probe) { memory_model.pNext = chain; chain = &memory_model; }
+    VkPhysicalDeviceProvokingVertexFeaturesEXT provoking = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT };
+    if(connected_color_probe && provoking_vertex_extension) { provoking.pNext = chain; chain = &provoking; }
     VkPhysicalDeviceHostImageCopyFeaturesEXT host_copy = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES_EXT };
     if(host_copy_probe) { host_copy.pNext = chain; chain = &host_copy; }
     VkPhysicalDeviceFeatures2 features = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = chain };
@@ -300,17 +342,32 @@ static int setup(void)
         chain = &memory_model;
         enabled[enabled_count++] = VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME;
     }
+    if(connected_color_probe)
+    {
+        if(!provoking.provokingVertexLast) { printf("VKTEST provokingVertexLast unavailable\n"); return 1; }
+        provoking.transformFeedbackPreservesProvokingVertex = VK_FALSE;
+        provoking.pNext = chain;
+        chain = &provoking;
+        enabled[enabled_count++] = VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME;
+    }
     if(host_copy_probe)
     {
         if(!host_copy.hostImageCopy) { printf("VKTEST hostImageCopy unavailable\n"); return 1; }
         host_copy.pNext = chain;
         chain = &host_copy;
-        enabled[enabled_count++] = VK_KHR_COPY_COMMANDS_2_EXTENSION_NAME;
-        enabled[enabled_count++] = VK_KHR_FORMAT_FEATURE_FLAGS_2_EXTENSION_NAME;
-        enabled[enabled_count++] = VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME;
+        if(requested_api < VK_API_VERSION_1_3)
+        {
+            enabled[enabled_count++] = VK_KHR_COPY_COMMANDS_2_EXTENSION_NAME;
+            enabled[enabled_count++] = VK_KHR_FORMAT_FEATURE_FLAGS_2_EXTENSION_NAME;
+        }
+        if(requested_api < VK_API_VERSION_1_4) enabled[enabled_count++] = VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME;
     }
     VkPhysicalDeviceFeatures enabled_features = { .sampleRateShading = sample_rate_probe,
-        .fragmentStoresAndAtomics = fragment_atomic_probe, .fillModeNonSolid = non_solid_index_probe };
+        .multiDrawIndirect = multi_draw_probe,
+        .fragmentStoresAndAtomics = fragment_atomic_probe, .fillModeNonSolid = non_solid_index_probe,
+        .shaderStorageImageArrayDynamicIndexing = compute_image_atomic_probe,
+        .shaderStorageImageExtendedFormats = storage_sampling_probe,
+        .vertexPipelineStoresAndAtomics = stage_ordering_probe };
     if(non_solid_index_probe && !features.features.fillModeNonSolid)
     {
         printf("VKTEST fillModeNonSolid unavailable\n");
@@ -326,10 +383,27 @@ static int setup(void)
         printf("VKTEST fragmentStoresAndAtomics unavailable\n");
         return 1;
     }
+    if(stage_ordering_probe && !features.features.vertexPipelineStoresAndAtomics)
+    {
+        printf("VKTEST vertexPipelineStoresAndAtomics unavailable\n");
+        return 1;
+    }
+    if(compute_image_atomic_probe && !features.features.shaderStorageImageArrayDynamicIndexing)
+    {
+        printf("VKTEST shaderStorageImageArrayDynamicIndexing unavailable\n");
+        return 1;
+    }
+    if(storage_sampling_probe && !features.features.shaderStorageImageExtendedFormats)
+    {
+        printf("VKTEST shaderStorageImageExtendedFormats unavailable\n");
+        return 1;
+    }
     VkDeviceCreateInfo device_info = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .queueCreateInfoCount = transfer_family ? 2 : 1, .pQueueCreateInfos = queue_info,
         .pNext = chain, .enabledExtensionCount = enabled_count, .ppEnabledExtensionNames = enabled,
-        .pEnabledFeatures = sample_rate_probe || fragment_atomic_probe || non_solid_index_probe ? &enabled_features : 0 };
+        .pEnabledFeatures = sample_rate_probe || fragment_atomic_probe || non_solid_index_probe ||
+            compute_image_atomic_probe || storage_sampling_probe || stage_ordering_probe ?
+            &enabled_features : 0 };
     CHECK(vkCreateDevice(physical, &device_info, 0, &device));
     vkGetDeviceQueue(device, 0, 0, &queue);
     if(transfer_family)
@@ -360,7 +434,8 @@ static Buffer buffer_with_sharing(VkDeviceSize size, int host, uint32_t family)
     Buffer b = { .size = size };
     VkBufferCreateInfo info = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
         .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT };
+            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+            VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT };
     const uint32_t families[] = { 0, family };
     if(family)
     {
@@ -394,12 +469,13 @@ static void buffer_free(Buffer *b)
 
 typedef struct { VkImage image; VkDeviceMemory memory; VkFormat format; uint32_t width, height; } Image;
 
-static Image image(VkFormat format, uint32_t width, uint32_t height, uint32_t mips, VkSampleCountFlagBits samples, VkImageUsageFlags usage)
+static Image image_flags(VkFormat format, uint32_t width, uint32_t height, uint32_t mips, VkSampleCountFlagBits samples,
+                         VkImageUsageFlags usage, VkImageCreateFlags flags)
 {
     Image i = { .format = format, .width = width, .height = height };
     VkImageCreateInfo info = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = format,
         .extent = { width, height, 1 }, .mipLevels = mips, .arrayLayers = 1, .samples = samples, .tiling = VK_IMAGE_TILING_OPTIMAL,
-        .usage = usage, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED };
+        .usage = usage, .flags = flags, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED };
     vkCreateImage(device, &info, 0, &i.image);
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(device, i.image, &req);
@@ -408,6 +484,11 @@ static Image image(VkFormat format, uint32_t width, uint32_t height, uint32_t mi
     vkAllocateMemory(device, &alloc, 0, &i.memory);
     vkBindImageMemory(device, i.image, i.memory, 0);
     return i;
+}
+
+static Image image(VkFormat format, uint32_t width, uint32_t height, uint32_t mips, VkSampleCountFlagBits samples, VkImageUsageFlags usage)
+{
+    return image_flags(format, width, height, mips, samples, usage, 0);
 }
 
 static void image_free(Image *i)
@@ -436,13 +517,25 @@ static VkCommandBuffer begin(void)
 /** end, submit, wait for the fence */
 static VkResult run(VkCommandBuffer cb)
 {
-    vkEndCommandBuffer(cb);
+    VkResult r = vkEndCommandBuffer(cb);
+    if(r != VK_SUCCESS) return r;
     VkFence fence;
     VkFenceCreateInfo fence_info = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-    vkCreateFence(device, &fence_info, 0, &fence);
+    r = vkCreateFence(device, &fence_info, 0, &fence);
+    if(r != VK_SUCCESS) return r;
     VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
-    VkResult r = vkQueueSubmit(queue, 1, &submit, fence);
-    if(r == VK_SUCCESS) r = vkWaitForFences(device, 1, &fence, VK_TRUE, 30ull * 1000 * 1000 * 1000);
+    r = vkQueueSubmit(queue, 1, &submit, fence);
+    // llvmpipe also compiles shaders on the emulated CPU before the first fence.
+    const uint64_t seconds = driver_id == VK_DRIVER_ID_MESA_LLVMPIPE ? 120 : 30;
+    if(r == VK_SUCCESS) r = vkWaitForFences(device, 1, &fence, VK_TRUE, seconds * 1000000000ull);
+    if(r == VK_TIMEOUT)
+    {
+        // A timeout leaves the submission in flight. The caller cannot safely
+        // free its command buffer, fence, or resources and run another case.
+        printf("VKTEST error: queue submission timed out\n");
+        fflush(stdout);
+        _Exit(1);
+    }
     vkDestroyFence(device, fence, 0);
     vkFreeCommandBuffers(device, pool, 1, &cb);
     return r;
@@ -545,6 +638,412 @@ static int test_image_roundtrip(void)
     return 0;
 }
 
+static const VkImageCreateInfo alias_image = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = VK_IMAGE_CREATE_ALIAS_BIT,
+    .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = { 2, 2, 1 }, .mipLevels = 1,
+    .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+    .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT };
+
+static int create_aliased_images(const VkImageCreateInfo *create, VkImage *images, uint32_t count, VkDeviceMemory *memory)
+{
+    for(uint32_t i = 0; i < count; i++) CHECK(vkCreateImage(device, create, 0, &images[i]));
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(device, images[0], &req);
+    const VkDeviceSize offset = (req.size + req.alignment - 1) / req.alignment * req.alignment;
+    const VkMemoryAllocateInfo allocate = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = count == 3 ? offset + req.size : req.size,
+        .memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) };
+    CHECK(vkAllocateMemory(device, &allocate, 0, memory));
+    VkBindImageMemoryInfo binds[3];
+    for(uint32_t i = 0; i < count; i++)
+        binds[i] = (VkBindImageMemoryInfo){ VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, 0, images[i], *memory, i == 2 ? offset : 0 };
+    CHECK(vkBindImageMemory2(device, count, binds));
+    return 0;
+}
+
+/** Two optimal images at the same offset share contents and lifetime independently. */
+static int test_image_memory_alias(void)
+{
+    VkImage images[3];
+    VkDeviceMemory memory;
+    if(create_aliased_images(&alias_image, images, 3, &memory)) return 1;
+    Buffer data = buffer(32, 1), out = buffer(48, 1);
+    for(unsigned i = 0; i < 32; i++) data.map[i] = 11 + i * 7;
+    VkBufferImageCopy region = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { 2, 2, 1 } };
+    VkCommandBuffer cb = begin();
+    for(unsigned i = 0; i < 3; i++)
+        layout(cb, images[i], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    vkCmdCopyBufferToImage(cb, data.buffer, images[0], VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+    region.bufferOffset = 16;
+    vkCmdCopyBufferToImage(cb, data.buffer, images[2], VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+    barrier(cb);
+    region.bufferOffset = 0;
+    vkCmdCopyImageToBuffer(cb, images[1], VK_IMAGE_LAYOUT_GENERAL, out.buffer, 1, &region);
+    barrier(cb);
+    const VkImageCopy disjoint = { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+        .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .dstOffset = { 0, 1, 0 }, .extent = { 2, 1, 1 } };
+    vkCmdCopyImage(cb, images[0], VK_IMAGE_LAYOUT_GENERAL, images[1], VK_IMAGE_LAYOUT_GENERAL, 1, &disjoint);
+    barrier(cb);
+    CHECK(run(cb));
+    vkDestroyImage(device, images[0], 0);
+    cb = begin();
+    region.bufferOffset = 16;
+    vkCmdCopyImageToBuffer(cb, images[1], VK_IMAGE_LAYOUT_GENERAL, out.buffer, 1, &region);
+    region.bufferOffset = 32;
+    vkCmdCopyImageToBuffer(cb, images[2], VK_IMAGE_LAYOUT_GENERAL, out.buffer, 1, &region);
+    CHECK(run(cb));
+    EXPECT(!memcmp(out.map, data.map, 16) && !memcmp(out.map + 16, data.map, 8) &&
+        !memcmp(out.map + 24, data.map, 8) && !memcmp(out.map + 32, data.map + 16, 16), "optimal image alias or lifetime differs");
+    if(!failure[0]) printf("VKTEST image alias verify shared=2 independent=1 disjoint-copy=1 bytes=48\n");
+    buffer_free(&out);
+    buffer_free(&data);
+    vkDestroyImage(device, images[1], 0);
+    vkDestroyImage(device, images[2], 0);
+    vkFreeMemory(device, memory, 0);
+    return !!failure[0];
+}
+
+static int test_mutable_image_alias(void)
+{
+    VkImageCreateInfo create = alias_image;
+    create.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+    create.extent.width = create.extent.height = 4;
+    create.mipLevels = 2;
+    create.arrayLayers = 6;
+    create.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    VkImage images[2];
+    VkDeviceMemory memory;
+    if(create_aliased_images(&create, images, 2, &memory)) return 1;
+    const VkImageViewCreateInfo view_info = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = images[1],
+        .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_SRGB,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 4, 1 } };
+    VkImageView view;
+    CHECK(vkCreateImageView(device, &view_info, 0, &view));
+    const VkAttachmentDescription attachment = { .format = VK_FORMAT_R8G8B8A8_SRGB, .samples = VK_SAMPLE_COUNT_1_BIT,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        .initialLayout = VK_IMAGE_LAYOUT_GENERAL, .finalLayout = VK_IMAGE_LAYOUT_GENERAL };
+    const VkAttachmentReference reference = { .attachment = 0, .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+    const VkSubpassDescription subpass = { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+        .colorAttachmentCount = 1, .pColorAttachments = &reference };
+    const VkRenderPassCreateInfo pass_info = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+        .attachmentCount = 1, .pAttachments = &attachment, .subpassCount = 1, .pSubpasses = &subpass };
+    VkRenderPass pass;
+    CHECK(vkCreateRenderPass(device, &pass_info, 0, &pass));
+    const VkFramebufferCreateInfo framebuffer_info = { .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+        .renderPass = pass, .attachmentCount = 1, .pAttachments = &view, .width = 2, .height = 2, .layers = 1 };
+    VkFramebuffer framebuffer;
+    CHECK(vkCreateFramebuffer(device, &framebuffer_info, 0, &framebuffer));
+    const VkImageSubresourceRange all = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 2, 0, 6 };
+    const VkImageMemoryBarrier transition[] = {
+        { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = images[0], .subresourceRange = all },
+        { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL, .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = images[1], .subresourceRange = all },
+    };
+    VkCommandBuffer cb = begin();
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, 0, 0, 0, 2, transition);
+    const VkClearColorValue base = { .float32 = { 0, 1, 0, 1 } };
+    vkCmdClearColorImage(cb, images[0], VK_IMAGE_LAYOUT_GENERAL, &base, 1, &all);
+    const VkMemoryBarrier before_render = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT };
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        0, 1, &before_render, 0, 0, 0, 0);
+    const VkClearValue srgb = { .color.float32 = { 0.5f, 0, 1, 1 } };
+    const VkRenderPassBeginInfo render = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+        .renderPass = pass, .framebuffer = framebuffer, .renderArea = { {0, 0}, {2, 2} },
+        .clearValueCount = 1, .pClearValues = &srgb };
+    vkCmdBeginRenderPass(cb, &render, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdEndRenderPass(cb);
+    const VkMemoryBarrier before_read = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT };
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &before_read, 0, 0, 0, 0);
+    Buffer out = buffer(96, 1);
+    const VkBufferImageCopy reads[] = {
+        { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 1, 4, 1 }, .imageExtent = { 2, 2, 1 } },
+        { .bufferOffset = 16, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 1, 3, 1 }, .imageExtent = { 2, 2, 1 } },
+        { .bufferOffset = 32, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 4, 1 }, .imageExtent = { 4, 4, 1 } },
+    };
+    vkCmdCopyImageToBuffer(cb, images[0], VK_IMAGE_LAYOUT_GENERAL, out.buffer, 3, reads);
+    CHECK(run(cb));
+    const uint8_t changed[] = { 188, 0, 255, 255 }, unchanged[] = { 0, 255, 0, 255 };
+    for(unsigned i = 0; i < 96; i += 4)
+        EXPECT(!memcmp(out.map + i, i < 16 ? changed : unchanged, 4), "sRGB alias changed an unexpected mip or layer");
+    if(!failure[0]) printf("VKTEST mutable alias ok mips=2 layers=6 srgbMip=1 srgbLayer=4 bytes=96\n");
+    buffer_free(&out);
+    vkDestroyFramebuffer(device, framebuffer, 0);
+    vkDestroyRenderPass(device, pass, 0);
+    vkDestroyImageView(device, view, 0);
+    vkDestroyImage(device, images[0], 0);
+    vkDestroyImage(device, images[1], 0);
+    vkFreeMemory(device, memory, 0);
+    return !!failure[0];
+}
+
+static int test_multisample_image_alias(void)
+{
+    const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+    const VkImageFormatListCreateInfo formats = { .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+        .viewFormatCount = 1, .pViewFormats = &format };
+    VkImageCreateInfo create = alias_image;
+    create.pNext = &formats;
+    create.samples = VK_SAMPLE_COUNT_4_BIT;
+    create.arrayLayers = 2;
+    VkImage images[3];
+    VkDeviceMemory memory;
+    if(create_aliased_images(&create, images, 3, &memory)) return 1;
+    Image resolved = {0};
+    create.pNext = 0;
+    create.flags = 0;
+    create.samples = VK_SAMPLE_COUNT_1_BIT;
+    if(create_aliased_images(&create, &resolved.image, 1, &resolved.memory)) return 1;
+    Buffer out = buffer(64, 1);
+    const VkClearColorValue colors[] = { { .float32 = { 1, 0, 0, 1 } }, { .float32 = { 0, 1, 0, 1 } }, { .float32 = { 0, 0, 1, 1 } } };
+    const VkImageSubresourceRange ranges[] = { { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+        { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 1, 1 }, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 2 } };
+    VkCommandBuffer cb = begin();
+    for(unsigned i = 0; i < 3; i++)
+        layout(cb, images[i], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    layout(cb, resolved.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    vkCmdClearColorImage(cb, images[0], VK_IMAGE_LAYOUT_GENERAL, &colors[0], 1, &ranges[0]);
+    vkCmdClearColorImage(cb, images[0], VK_IMAGE_LAYOUT_GENERAL, &colors[1], 1, &ranges[1]);
+    vkCmdClearColorImage(cb, images[2], VK_IMAGE_LAYOUT_GENERAL, &colors[2], 1, &ranges[2]);
+    const VkImageResolve resolve = { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2 },
+        .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2 }, .extent = { 2, 2, 1 } };
+    VkBufferImageCopy copy = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2 }, .imageExtent = { 2, 2, 1 } };
+    for(unsigned i = 0; i < 2; i++) {
+        barrier(cb);
+        vkCmdResolveImage(cb, images[1 + i], VK_IMAGE_LAYOUT_GENERAL, resolved.image, VK_IMAGE_LAYOUT_GENERAL, 1, &resolve);
+        barrier(cb);
+        copy.bufferOffset = 32 * i;
+        vkCmdCopyImageToBuffer(cb, resolved.image, VK_IMAGE_LAYOUT_GENERAL, out.buffer, 1, &copy);
+    }
+    CHECK(run(cb));
+    const uint8_t expected[][4] = { { 255, 0, 0, 255 }, { 0, 255, 0, 255 }, { 0, 0, 255, 255 }, { 0, 0, 255, 255 } };
+    for(unsigned i = 0; i < 64; i += 4) EXPECT(!memcmp(out.map + i, expected[i / 16], 4), "multisample alias resolve differs");
+    if(!failure[0]) printf("VKTEST multisample alias ok samples=4 layers=2 bytes=64\n");
+    buffer_free(&out);
+    image_free(&resolved);
+    for(unsigned i = 0; i < 3; i++) vkDestroyImage(device, images[i], 0);
+    vkFreeMemory(device, memory, 0);
+    return !!failure[0];
+}
+
+static int linear_memory_alias(VkFormat format)
+{
+    enum { width = 65, height = 2, second = 256, raw = 512 };
+    VkImageCreateInfo create = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = VK_IMAGE_CREATE_ALIAS_BIT,
+        .imageType = VK_IMAGE_TYPE_2D, .format = format, .extent = { width, height, 1 }, .mipLevels = 1,
+        .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_LINEAR,
+        .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT };
+    VkImage rgba, red;
+    CHECK(vkCreateImage(device, &create, 0, &rgba));
+    create.format = VK_FORMAT_R8_UNORM;
+    CHECK(vkCreateImage(device, &create, 0, &red));
+    const VkImageSubresource subresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
+    VkSubresourceLayout color_layout, red_layout;
+    vkGetImageSubresourceLayout(device, rgba, &subresource, &color_layout);
+    vkGetImageSubresourceLayout(device, red, &subresource, &red_layout);
+    VkMemoryRequirements color_req, red_req, buffer_req;
+    vkGetImageMemoryRequirements(device, rgba, &color_req);
+    vkGetImageMemoryRequirements(device, red, &red_req);
+    const VkDeviceSize bytes = (color_req.size > red_req.size ? color_req.size : red_req.size) & ~(VkDeviceSize)3;
+    uint8_t expected[4096];
+    EXPECT(bytes <= sizeof expected && color_layout.rowPitch != red_layout.rowPitch, "linear image pitches");
+    if(failure[0]) return 0;
+    const VkBufferCreateInfo buffer_info = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes,
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT };
+    VkBuffer buffer_alias;
+    CHECK(vkCreateBuffer(device, &buffer_info, 0, &buffer_alias));
+    vkGetBufferMemoryRequirements(device, buffer_alias, &buffer_req);
+    const VkDeviceSize image_size = color_req.size > red_req.size ? color_req.size : red_req.size;
+    const VkMemoryAllocateInfo info = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = image_size > buffer_req.size ? image_size : buffer_req.size,
+        .memoryTypeIndex = memory_type(color_req.memoryTypeBits & red_req.memoryTypeBits & buffer_req.memoryTypeBits,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) };
+    VkDeviceMemory memory;
+    CHECK(vkAllocateMemory(device, &info, 0, &memory));
+    CHECK(vkBindBufferMemory(device, buffer_alias, memory, 0));
+    CHECK(vkBindImageMemory(device, rgba, memory, 0));
+    CHECK(vkBindImageMemory(device, red, memory, 0));
+    Buffer upload = buffer(bytes, 1), out = buffer(raw + bytes, 1);
+    for(unsigned i = 0; i < bytes; i++) upload.map[i] = 19 + 13 * i;
+    memcpy(expected, upload.map, bytes);
+
+    VkCommandBuffer cb = begin();
+    layout(cb, rgba, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    layout(cb, red, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    const VkBufferCopy upload_region = { .size = bytes };
+    vkCmdCopyBuffer(cb, upload.buffer, buffer_alias, 1, &upload_region);
+    barrier(cb);
+    VkBufferImageCopy read = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { width, height, 1 } };
+    vkCmdCopyImageToBuffer(cb, red, VK_IMAGE_LAYOUT_GENERAL, out.buffer, 1, &read);
+    barrier(cb);
+    const VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    VkClearColorValue clear = { .float32 = { 0, 1, 0, 1 } };
+    if(format == VK_FORMAT_R8G8B8A8_UINT)
+        clear = (VkClearColorValue){ .uint32 = { 0, 255, 0, 255 } };
+    vkCmdClearColorImage(cb, rgba, VK_IMAGE_LAYOUT_GENERAL, &clear, 1, &range);
+    barrier(cb);
+    const VkBufferImageCopy update = { .bufferOffset = 4, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+        .imageOffset = { 61, 1, 0 }, .imageExtent = { 3, 1, 1 } };
+    vkCmdCopyBufferToImage(cb, upload.buffer, red, VK_IMAGE_LAYOUT_GENERAL, 1, &update);
+    barrier(cb);
+    const VkImageCopy move = { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .srcOffset = { 61, 1, 0 },
+        .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .dstOffset = { 3, 0, 0 }, .extent = { 3, 1, 1 } };
+    vkCmdCopyImage(cb, red, VK_IMAGE_LAYOUT_GENERAL, red, VK_IMAGE_LAYOUT_GENERAL, 1, &move);
+    barrier(cb);
+    read.bufferOffset = second;
+    vkCmdCopyImageToBuffer(cb, red, VK_IMAGE_LAYOUT_GENERAL, out.buffer, 1, &read);
+    const VkBufferCopy read_raw = { .dstOffset = raw, .size = bytes };
+    vkCmdCopyBuffer(cb, buffer_alias, out.buffer, 1, &read_raw);
+    CHECK(run(cb));
+
+    for(unsigned y = 0; y < height; y++)
+    {
+        EXPECT(!memcmp(out.map + y * width, upload.map + red_layout.offset + y * red_layout.rowPitch, width), "buffer writes visible through image");
+        for(unsigned x = 0; x < width * 4; x++)
+            expected[color_layout.offset + y * color_layout.rowPitch + x] = x & 1 ? 255 : 0;
+    }
+    memcpy(expected + red_layout.offset + red_layout.rowPitch + 61, upload.map + 4, 3);
+    memcpy(expected + red_layout.offset + 3, upload.map + 4, 3);
+    for(unsigned y = 0; y < height; y++)
+        EXPECT(!memcmp(out.map + second + y * width, expected + red_layout.offset + y * red_layout.rowPitch, width),
+            "differently pitched alias reflects image writes");
+    EXPECT(!memcmp(out.map + raw, expected, bytes), "image writes visible through buffer with padding intact");
+    if(!failure[0]) printf("VKTEST linear alias verify buffer=1 images=2 rowPitch=%llu,%llu bytes=%llu\n",
+        (unsigned long long)color_layout.rowPitch, (unsigned long long)red_layout.rowPitch, (unsigned long long)bytes);
+    else
+    {
+        printf("VKTEST linear alias mismatch rowPitch=%llu,%llu: %s\n",
+            (unsigned long long)color_layout.rowPitch, (unsigned long long)red_layout.rowPitch, failure);
+        for(unsigned i = 0; i < bytes; i++) if(out.map[raw + i] != expected[i])
+        {
+            printf("VKTEST linear alias first raw mismatch offset=%u observed=%u expected=%u\n", i, out.map[raw + i], expected[i]);
+            break;
+        }
+    }
+    buffer_free(&out);
+    buffer_free(&upload);
+    vkDestroyBuffer(device, buffer_alias, 0);
+    vkDestroyImage(device, red, 0);
+    vkDestroyImage(device, rgba, 0);
+    vkFreeMemory(device, memory, 0);
+    return !!failure[0];
+}
+
+static int test_linear_memory_alias(void)
+{
+    return linear_memory_alias(VK_FORMAT_R8G8B8A8_UNORM);
+}
+
+static int test_linear_uint_alias(void)
+{
+    return linear_memory_alias(VK_FORMAT_R8G8B8A8_UINT);
+}
+
+static int test_linear_subresource_alias(void)
+{
+    enum { width = 65, height = 8, layers = 4, raw = 2048 };
+    VkImageCreateInfo create = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = VK_IMAGE_CREATE_ALIAS_BIT,
+        .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = { width, 4, 1 }, .mipLevels = 2,
+        .arrayLayers = 2, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_LINEAR,
+        .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT };
+    VkImage color, red;
+    CHECK(vkCreateImage(device, &create, 0, &color));
+    create.format = VK_FORMAT_R8_UNORM;
+    create.extent.height = height;
+    create.arrayLayers = layers;
+    CHECK(vkCreateImage(device, &create, 0, &red));
+    const VkImageSubresource selected = { VK_IMAGE_ASPECT_COLOR_BIT, 1, 1 };
+    VkSubresourceLayout color_layout, red_layout[layers], red_mips[2];
+    vkGetImageSubresourceLayout(device, color, &selected, &color_layout);
+    for(unsigned i = 0; i < layers; i++) {
+        const VkImageSubresource s = { VK_IMAGE_ASPECT_COLOR_BIT, 0, i };
+        vkGetImageSubresourceLayout(device, red, &s, &red_layout[i]);
+    }
+    for(unsigned i = 0; i < 2; i++) {
+        const VkImageSubresource s = { VK_IMAGE_ASPECT_COLOR_BIT, 1, i + 1 };
+        vkGetImageSubresourceLayout(device, red, &s, &red_mips[i]);
+    }
+    VkMemoryRequirements color_req, red_req, buffer_req;
+    vkGetImageMemoryRequirements(device, color, &color_req);
+    vkGetImageMemoryRequirements(device, red, &red_req);
+    const VkDeviceSize bytes = (color_req.size > red_req.size ? color_req.size : red_req.size) & ~(VkDeviceSize)3;
+    uint8_t expected[65536];
+    EXPECT(bytes <= sizeof expected && color_layout.offset > 0 && red_layout[1].offset != red_layout[2].offset &&
+        red_mips[0].offset != red_mips[1].offset, "linear subresources need distinct offsets");
+    if(failure[0]) return 1;
+    const VkBufferCreateInfo buffer_info = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes,
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT };
+    VkBuffer alias;
+    CHECK(vkCreateBuffer(device, &buffer_info, 0, &alias));
+    vkGetBufferMemoryRequirements(device, alias, &buffer_req);
+    const VkDeviceSize image_size = color_req.size > red_req.size ? color_req.size : red_req.size;
+    const VkMemoryAllocateInfo info = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = image_size > buffer_req.size ? image_size : buffer_req.size,
+        .memoryTypeIndex = memory_type(color_req.memoryTypeBits & red_req.memoryTypeBits & buffer_req.memoryTypeBits,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) };
+    VkDeviceMemory memory;
+    CHECK(vkAllocateMemory(device, &info, 0, &memory));
+    CHECK(vkBindBufferMemory(device, alias, memory, 0));
+    CHECK(vkBindImageMemory(device, color, memory, 0));
+    CHECK(vkBindImageMemory(device, red, memory, 0));
+    Buffer upload = buffer(bytes, 1), out = buffer(raw + bytes, 1);
+    for(unsigned i = 0; i < bytes; i++) upload.map[i] = 19 + 13 * i;
+    memcpy(expected, upload.map, bytes);
+
+    VkCommandBuffer cb = begin();
+    layout(cb, color, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    layout(cb, red, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    const VkBufferCopy to_alias = { .size = bytes };
+    vkCmdCopyBuffer(cb, upload.buffer, alias, 1, &to_alias);
+    barrier(cb);
+    const VkImageSubresourceRange clear_range = { VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 1, 1 };
+    const VkClearColorValue green = { .float32 = { 0, 1, 0, 1 } };
+    vkCmdClearColorImage(cb, color, VK_IMAGE_LAYOUT_GENERAL, &green, 1, &clear_range);
+    barrier(cb);
+    const VkBufferImageCopy update = { .bufferOffset = 4, .bufferRowLength = 5, .bufferImageHeight = 3,
+        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 2 }, .imageOffset = { 7, 1, 0 }, .imageExtent = { 3, 2, 1 } };
+    vkCmdCopyBufferToImage(cb, upload.buffer, red, VK_IMAGE_LAYOUT_GENERAL, 1, &update);
+    barrier(cb);
+    const VkImageCopy move = { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 1 }, .srcOffset = { 7, 1, 0 },
+        .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 1, 2, 1 }, .dstOffset = { 9, 0, 0 }, .extent = { 3, 2, 1 } };
+    vkCmdCopyImage(cb, red, VK_IMAGE_LAYOUT_GENERAL, red, VK_IMAGE_LAYOUT_GENERAL, 1, &move);
+    barrier(cb);
+    const VkBufferImageCopy read = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, layers - 1 }, .imageExtent = { width, height, 1 } };
+    vkCmdCopyImageToBuffer(cb, red, VK_IMAGE_LAYOUT_GENERAL, out.buffer, 1, &read);
+    const VkBufferCopy read_raw = { .dstOffset = raw, .size = bytes };
+    vkCmdCopyBuffer(cb, alias, out.buffer, 1, &read_raw);
+    CHECK(run(cb));
+
+    for(unsigned y = 0; y < 2; y++) for(unsigned x = 0; x < 4 * (width >> 1); x++)
+        expected[color_layout.offset + y * color_layout.rowPitch + x] = x & 1 ? 255 : 0;
+    for(unsigned i = 0; i < 2; i++) for(unsigned y = 0; y < 2; y++)
+        memcpy(expected + red_mips[i].offset + (y + 1) * red_mips[i].rowPitch + 7, upload.map + 4 + i * 15 + y * 5, 3);
+    for(unsigned y = 0; y < 2; y++)
+        memcpy(expected + red_mips[1].offset + y * red_mips[1].rowPitch + 9, upload.map + 4 + y * 5, 3);
+    unsigned visible = 0;
+    for(unsigned i = 1; i < layers; i++) for(unsigned y = 0; y < height; y++) {
+        const VkDeviceSize offset = red_layout[i].offset + y * red_layout[i].rowPitch;
+        visible += memcmp(expected + offset, upload.map + offset, width) != 0;
+        EXPECT(!memcmp(out.map + ((i - 1) * height + y) * width, expected + offset, width), "layered alias image readback differs");
+    }
+    EXPECT(visible > 0, "the cleared mip must overlap an image with a different layout");
+    EXPECT(!memcmp(out.map + raw, expected, bytes), "layered alias allocation or padding differs");
+    if(!failure[0]) printf("VKTEST linear subresource alias ok layers=3 mips=2 visibleRows=%u bytes=%llu\n", visible, (unsigned long long)bytes);
+    buffer_free(&out);
+    buffer_free(&upload);
+    vkDestroyBuffer(device, alias, 0);
+    vkDestroyImage(device, red, 0);
+    vkDestroyImage(device, color, 0);
+    vkFreeMemory(device, memory, 0);
+    return !!failure[0];
+}
+
 /** a region of mip 1 */
 static int test_image_mip_region(void)
 {
@@ -563,6 +1062,62 @@ static int test_image_mip_region(void)
     CHECK(run(cb));
     EXPECT(!memcmp(dst.map, src.map, 8 * 6 * 4), "the region of mip 1 differs");
     image_free(&img); buffer_free(&src); buffer_free(&dst);
+    return 0;
+}
+
+static int test_large_array_layers(void)
+{
+    const VkFormat format = VK_FORMAT_R8G8B8A8_UINT;
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    const uint32_t layers = 2048;
+    VkPhysicalDeviceProperties device_properties;
+    vkGetPhysicalDeviceProperties(physical, &device_properties);
+    EXPECT(device_properties.limits.maxImageArrayLayers >= layers, "device array layer limit is below 2048");
+    VkImageFormatProperties format_properties;
+    CHECK(vkGetPhysicalDeviceImageFormatProperties(physical, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &format_properties));
+    EXPECT(format_properties.maxArrayLayers >= layers, "format array layer limit is below 2048");
+
+    Image img = {0};
+    VkImageCreateInfo create = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = format,
+        .extent = { 1, 1, 1 }, .mipLevels = 1, .arrayLayers = layers, .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = usage };
+    CHECK(vkCreateImage(device, &create, 0, &img.image));
+    VkMemoryRequirements requirement;
+    vkGetImageMemoryRequirements(device, img.image, &requirement);
+    VkMemoryAllocateInfo allocation = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = requirement.size,
+        .memoryTypeIndex = memory_type(requirement.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) };
+    CHECK(vkAllocateMemory(device, &allocation, 0, &img.memory));
+    CHECK(vkBindImageMemory(device, img.image, img.memory, 0));
+    VkImageView view;
+    VkImageViewCreateInfo view_info = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = img.image,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY, .format = format,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers } };
+    CHECK(vkCreateImageView(device, &view_info, 0, &view));
+
+    const uint32_t tested[] = { 0, 255, 256, 1023, 1024, 2047 };
+    VkBufferImageCopy copies[sizeof(tested) / sizeof(tested[0])];
+    const uint32_t count = sizeof(copies) / sizeof(copies[0]);
+    Buffer src = buffer(count * 4, 1), dst = buffer(count * 4, 1);
+    for(uint32_t i = 0; i < count; i++)
+    {
+        const uint32_t texel = 0xabc00000 ^ tested[i];
+        memcpy(src.map + i * 4, &texel, 4);
+        copies[i] = (VkBufferImageCopy){ .bufferOffset = i * 4,
+            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, tested[i], 1 }, .imageExtent = { 1, 1, 1 } };
+    }
+    memset(dst.map, 0, dst.size);
+    VkCommandBuffer cb = begin();
+    layout(cb, img.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdCopyBufferToImage(cb, src.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, copies);
+    layout(cb, img.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    vkCmdCopyImageToBuffer(cb, img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.buffer, count, copies);
+    CHECK(run(cb));
+    const int bad = memcmp(src.map, dst.map, count * 4);
+    vkDestroyImageView(device, view, 0);
+    image_free(&img);
+    buffer_free(&src);
+    buffer_free(&dst);
+    EXPECT(!bad, "image array layer bytes differ");
     return 0;
 }
 
@@ -673,6 +1228,54 @@ static int test_copy_image(void)
     EXPECT(!bad, "the copied region (or what is around it) differs");
     image_free(&a); image_free(&b); buffer_free(&src); buffer_free(&out);
     return 0;
+}
+
+static int test_storage_blit(void)
+{
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+    const VkImageLayout general = VK_IMAGE_LAYOUT_GENERAL;
+    const VkImageSubresourceLayers layer = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    Image rg = image(VK_FORMAT_R8G8_UNORM, 4, 1, 1, VK_SAMPLE_COUNT_1_BIT, usage);
+    Image half = image(VK_FORMAT_R16G16_SFLOAT, 4, 1, 1, VK_SAMPLE_COUNT_1_BIT, usage);
+    Buffer src = buffer(24, 1), out = buffer(24, 1);
+    const uint8_t ramp[] = { 0, 0, 0, 255, 255, 0, 255, 255 };
+    const uint16_t original[] = { 0x3400, 0xbc00, 0x3400, 0xbc00, 0x3400, 0xbc00, 0x3400, 0xbc00 };
+
+    memcpy(src.map, ramp, sizeof ramp);
+    memcpy(src.map + 8, original, sizeof original);
+    VkCommandBuffer cb = begin();
+    layout(cb, rg.image, layer.aspectMask, VK_IMAGE_LAYOUT_UNDEFINED, general);
+    layout(cb, half.image, layer.aspectMask, VK_IMAGE_LAYOUT_UNDEFINED, general);
+    VkBufferImageCopy copy = { .imageSubresource = layer, .imageExtent = { 4, 1, 1 } };
+    vkCmdCopyBufferToImage(cb, src.buffer, rg.image, general, 1, &copy);
+    copy.bufferOffset = 8;
+    vkCmdCopyBufferToImage(cb, src.buffer, half.image, general, 1, &copy);
+    barrier(cb);
+    VkImageBlit blit = { .srcSubresource = layer, .srcOffsets = { { 0, 0, 0 }, { 4, 1, 1 } },
+        .dstSubresource = layer, .dstOffsets = { { 1, 0, 0 }, { 3, 1, 1 } } };
+    vkCmdBlitImage(cb, rg.image, general, half.image, general, 1, &blit, VK_FILTER_LINEAR);
+    barrier(cb);
+    vkCmdCopyImageToBuffer(cb, half.image, general, out.buffer, 1, &copy);
+    blit.srcOffsets[0].x = 1;
+    blit.srcOffsets[1].x = 3;
+    vkCmdBlitImage(cb, half.image, general, rg.image, general, 1, &blit, VK_FILTER_NEAREST);
+    barrier(cb);
+    copy.bufferOffset = 0;
+    vkCmdCopyImageToBuffer(cb, rg.image, general, out.buffer, 1, &copy);
+    barrier(cb);
+    CHECK(run(cb));
+    const uint16_t *result = (const uint16_t *)(out.map + 8);
+    printf("VKTEST storage-blit half %04x,%04x %04x,%04x normalized %u,%u %u,%u\n",
+        result[2], result[3], result[4], result[5], out.map[2], out.map[3], out.map[4], out.map[5]);
+    EXPECT(!memcmp(result, original, 4) && !memcmp(result + 6, original + 6, 4), "untouched half-float margins");
+    // Half precision encodings of the midpoint rounded to R8 (127/255 and 128/255).
+    EXPECT(result[2] == 0 && result[4] == 0x3c00 && result[3] >= 0x37f8 && result[3] <= 0x3804 &&
+        result[5] >= 0x37f8 && result[5] <= 0x3804, "filtered normalized channels converted to half float");
+    EXPECT(out.map[0] == 0 && out.map[1] == 0 && out.map[2] == 0 && near(out.map[3], 128, 1) &&
+        out.map[4] == 255 && near(out.map[5], 128, 1) && out.map[6] == 255 && out.map[7] == 255,
+        "half-float to normalized storage blit and untouched margins");
+    image_free(&half); image_free(&rg); buffer_free(&out); buffer_free(&src);
+    return !!failure[0];
 }
 
 /** 4x4 -> 2x2, linear: each texel the average of 4 */
@@ -883,8 +1486,8 @@ static VkShaderModule shader(const uint32_t *code, size_t size)
 typedef struct {
     VkRenderPass pass;
     VkFramebuffer framebuffer;
-    Image color, resolve, depth;
-    VkImageView views[3];
+    Image color, resolve, depth, extra_color;
+    VkImageView views[4];
     int has_depth, samples;
 } Target;
 
@@ -898,12 +1501,12 @@ static VkImageView view_of(Image *img, VkImageAspectFlags aspect)
 }
 
 /** a render pass of a color attachment (cleared), maybe a depth one (cleared to 1), maybe 4x with a resolve */
-static Target target(int depth, int samples, VkClearColorValue unused)
+static Target make_target(int depth, int samples, VkFormat extra_color)
 {
     Target t = { .has_depth = depth, .samples = samples };
     VkSampleCountFlagBits count = samples > 1 ? VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT;
     t.color = image(VK_FORMAT_R8G8B8A8_UNORM, SIZE, SIZE, 1, count, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-    VkAttachmentDescription attachments[3] = {
+    VkAttachmentDescription attachments[4] = {
         { .format = VK_FORMAT_R8G8B8A8_UNORM, .samples = count, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
           .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
           .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, .finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL },
@@ -930,8 +1533,18 @@ static Target target(int depth, int samples, VkClearColorValue unused)
         depth_ref = (VkAttachmentReference){ n, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
         t.views[n++] = view_of(&t.depth, VK_IMAGE_ASPECT_DEPTH_BIT);
     }
-    VkSubpassDescription subpass = { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1,
-        .pColorAttachments = &color_ref, .pResolveAttachments = samples > 1 ? &resolve_ref : 0, .pDepthStencilAttachment = depth ? &depth_ref : 0 };
+    VkAttachmentReference colors[2] = { color_ref };
+    if(extra_color)
+    {
+        t.extra_color = image(extra_color, SIZE, SIZE, 1, count, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        attachments[n] = attachments[0];
+        attachments[n].format = extra_color;
+        colors[1] = (VkAttachmentReference){ n, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+        t.views[n++] = view_of(&t.extra_color, VK_IMAGE_ASPECT_COLOR_BIT);
+    }
+    const VkAttachmentReference resolves[] = { resolve_ref, { VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_UNDEFINED } };
+    VkSubpassDescription subpass = { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = extra_color ? 2 : 1,
+        .pColorAttachments = colors, .pResolveAttachments = samples > 1 ? resolves : 0, .pDepthStencilAttachment = depth ? &depth_ref : 0 };
     VkRenderPassCreateInfo info = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = n, .pAttachments = attachments,
         .subpassCount = 1, .pSubpasses = &subpass };
     vkCreateRenderPass(device, &info, 0, &t.pass);
@@ -941,23 +1554,30 @@ static Target target(int depth, int samples, VkClearColorValue unused)
     return t;
 }
 
+static Target target(int depth, int samples, VkClearColorValue unused)
+{
+    return make_target(depth, samples, VK_FORMAT_UNDEFINED);
+}
+
 static void target_free(Target *t)
 {
     vkDestroyFramebuffer(device, t->framebuffer, 0);
     vkDestroyRenderPass(device, t->pass, 0);
-    int n = 1 + (t->samples > 1) + t->has_depth;
+    int n = 1 + (t->samples > 1) + t->has_depth + !!t->extra_color.image;
     for(int i = 0; i < n; i++) vkDestroyImageView(device, t->views[i], 0);
     image_free(&t->color);
     if(t->samples > 1) image_free(&t->resolve);
     if(t->has_depth) image_free(&t->depth);
+    if(t->extra_color.image) image_free(&t->extra_color);
 }
 
 static void begin_pass(VkCommandBuffer cb, Target *t, float r, float g, float b)
 {
-    VkClearValue clears[3] = { { .color = { .float32 = { r, g, b, 1 } } } };
+    VkClearValue clears[4] = { { .color = { .float32 = { r, g, b, 1 } } } };
     int n = 1;
     if(t->samples > 1) clears[n++].color = clears[0].color;
     if(t->has_depth) clears[n++].depthStencil = (VkClearDepthStencilValue){ 1, 0 };
+    if(t->extra_color.image) n++;
     VkRenderPassBeginInfo info = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = t->pass, .framebuffer = t->framebuffer,
         .renderArea = { { 0, 0 }, { SIZE, SIZE } }, .clearValueCount = n, .pClearValues = clears };
     vkCmdBeginRenderPass(cb, &info, VK_SUBPASS_CONTENTS_INLINE);
@@ -1242,12 +1862,30 @@ static int test_blend_msaa(void)
 }
 
 /** a 2x2 texture, nearest, through a separate sampler: its texels in the quadrants */
-static int test_texture_format(VkFormat format, uint32_t width, const uint8_t *bytes, uint32_t len)
+static int test_texture_format(VkFormat format, uint32_t width, const uint8_t *bytes, uint32_t len, int alias)
 {
     Target t = target(0, 1, (VkClearColorValue){ 0 });
     Buffer texels = buffer(len, 1), out = buffer(SIZE * SIZE * 4, 1);
     memcpy(texels.map, bytes, len);
-    Image tex = image(format, width, width, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    Image tex = { .format = format };
+    VkImage upload_image;
+    if(alias)
+    {
+        VkImageCreateInfo create = alias_image;
+        create.format = format;
+        create.extent = (VkExtent3D){ width, width, 1 };
+        create.usage = usage;
+        VkImage images[2];
+        if(create_aliased_images(&create, images, 2, &tex.memory)) return 1;
+        upload_image = images[0];
+        tex.image = images[1];
+    }
+    else
+    {
+        tex = image(format, width, width, 1, VK_SAMPLE_COUNT_1_BIT, usage);
+        upload_image = tex.image;
+    }
     VkImageView view = view_of(&tex, VK_IMAGE_ASPECT_COLOR_BIT);
     VkSamplerCreateInfo sampler_info = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_NEAREST, .minFilter = VK_FILTER_NEAREST,
         .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
@@ -1292,7 +1930,8 @@ static int test_texture_format(VkFormat format, uint32_t width, const uint8_t *b
     VkDescriptorSetAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dpool, .descriptorSetCount = 1, .pSetLayouts = &set_layout };
     VkDescriptorSet set;
     vkAllocateDescriptorSets(device, &alloc, &set);
-    VkDescriptorImageInfo image_info = { .imageView = view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    const VkImageLayout sampled_layout = alias ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkDescriptorImageInfo image_info = { .imageView = view, .imageLayout = sampled_layout };
     VkDescriptorImageInfo sampler_desc = { .sampler = sampler };
     VkWriteDescriptorSet writes[2] = {
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &image_info },
@@ -1300,10 +1939,13 @@ static int test_texture_format(VkFormat format, uint32_t width, const uint8_t *b
     };
     vkUpdateDescriptorSets(device, 2, writes, 0, 0);
     VkCommandBuffer cb = begin();
-    layout(cb, tex.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    const VkImageLayout upload_layout = alias ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    layout(cb, upload_image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, upload_layout);
+    if(alias) layout(cb, tex.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, sampled_layout);
     VkBufferImageCopy copy = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { width, width, 1 } };
-    vkCmdCopyBufferToImage(cb, texels.buffer, tex.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-    layout(cb, tex.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    vkCmdCopyBufferToImage(cb, texels.buffer, upload_image, upload_layout, 1, &copy);
+    if(alias) barrier(cb);
+    else layout(cb, tex.image, VK_IMAGE_ASPECT_COLOR_BIT, upload_layout, sampled_layout);
     begin_pass(cb, &t, 0, 0, 0);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, 0, 1, &set, 0, 0);
@@ -1323,6 +1965,7 @@ static int test_texture_format(VkFormat format, uint32_t width, const uint8_t *b
     vkDestroyShaderModule(device, fs, 0);
     vkDestroySampler(device, sampler, 0);
     vkDestroyImageView(device, view, 0);
+    if(alias) vkDestroyImage(device, upload_image, 0);
     image_free(&tex);
     target_free(&t);
     buffer_free(&texels); buffer_free(&out);
@@ -1332,7 +1975,411 @@ static int test_texture_format(VkFormat format, uint32_t width, const uint8_t *b
 static int test_texture(void)
 {
     const uint8_t rgba[] = { 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255 };
-    return test_texture_format(VK_FORMAT_R8G8B8A8_UNORM, 2, rgba, sizeof rgba);
+    return test_texture_format(VK_FORMAT_R8G8B8A8_UNORM, 2, rgba, sizeof rgba, 0);
+}
+
+static int disjoint_plane_aliases(VkImageCreateInfo create, VkImage *planar, VkImage aliases[2], VkDeviceMemory memories[2])
+{
+    create.flags |= VK_IMAGE_CREATE_DISJOINT_BIT;
+    CHECK(vkCreateImage(device, &create, 0, planar));
+    VkBindImagePlaneMemoryInfo binds_plane[2];
+    VkBindImageMemoryInfo binds[2];
+    const VkFormat formats[2] = { VK_FORMAT_R8_UNORM, VK_FORMAT_R8G8_UNORM };
+    for(unsigned i = 0; i < 2; i++)
+    {
+        const VkImageAspectFlagBits aspect = VK_IMAGE_ASPECT_PLANE_0_BIT << i;
+        VkImagePlaneMemoryRequirementsInfo plane_info = { .sType = VK_STRUCTURE_TYPE_IMAGE_PLANE_MEMORY_REQUIREMENTS_INFO,
+            .planeAspect = aspect };
+        VkImageMemoryRequirementsInfo2 query = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+            .pNext = &plane_info, .image = *planar };
+        VkMemoryRequirements2 plane = { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
+        vkGetImageMemoryRequirements2(device, &query, &plane);
+        VkMemoryRequirements2 unbound = { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
+        const VkDeviceImageMemoryRequirements precreate = { .sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS,
+            .pCreateInfo = &create, .planeAspect = aspect };
+        vkGetDeviceImageMemoryRequirements(device, &precreate, &unbound);
+        EXPECT(plane.memoryRequirements.size && plane.memoryRequirements.size == unbound.memoryRequirements.size &&
+            plane.memoryRequirements.alignment == unbound.memoryRequirements.alignment &&
+            plane.memoryRequirements.memoryTypeBits == unbound.memoryRequirements.memoryTypeBits, "plane requirements match before and after creation");
+        VkImageCreateInfo single = create;
+        single.format = formats[i];
+        single.extent.width >>= i;
+        single.extent.height >>= i;
+        CHECK(vkCreateImage(device, &single, 0, &aliases[i]));
+        VkMemoryRequirements req;
+        vkGetImageMemoryRequirements(device, aliases[i], &req);
+        const VkDeviceSize alignment = req.alignment > plane.memoryRequirements.alignment ? req.alignment : plane.memoryRequirements.alignment;
+        const VkDeviceSize size = req.size > plane.memoryRequirements.size ? req.size : plane.memoryRequirements.size;
+        const uint32_t types = req.memoryTypeBits & plane.memoryRequirements.memoryTypeBits;
+        EXPECT(types && alignment, "a plane and its compatible single-plane alias can use the same allocation");
+        if(failure[0]) return 1;
+        const VkMemoryAllocateInfo allocate = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = alignment + size,
+            .memoryTypeIndex = memory_type(types, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) };
+        CHECK(vkAllocateMemory(device, &allocate, 0, &memories[i]));
+        binds_plane[i] = (VkBindImagePlaneMemoryInfo){ .sType = VK_STRUCTURE_TYPE_BIND_IMAGE_PLANE_MEMORY_INFO, .planeAspect = aspect };
+        binds[i] = (VkBindImageMemoryInfo){ VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, &binds_plane[i], *planar, memories[i], alignment };
+    }
+    CHECK(vkBindImageMemory(device, aliases[0], memories[0], binds[0].memoryOffset));
+    CHECK(vkBindImageMemory2(device, 2, binds));
+    CHECK(vkBindImageMemory(device, aliases[1], memories[1], binds[1].memoryOffset));
+    return 0;
+}
+
+/** Read both planes through a submission waiting on a timeline at snapshot time. */
+static int ycbcr_snapshot(void)
+{
+    setvbuf(stdout, 0, 2, 0);
+    printf("VKTEST requested Vulkan 1.%u\n", VK_API_VERSION_MINOR(requested_api));
+    if(setup()) return 1;
+    const uint8_t expected[12] = { 9, 64, 110, 217, 235, 72, 131, 19, 156, 32, 98, 210 };
+    const struct {
+        VkFormat format;
+        uint32_t width;
+        VkClearColorValue clear;
+        uint8_t bytes[4];
+    } formats[] = {
+        { VK_FORMAT_R8_SNORM, 4, { .float32 = { -0.25f } }, { 224, 224, 224, 224 } },
+        { VK_FORMAT_R16_SNORM, 2, { .float32 = { -0.25f } }, { 0, 224, 0, 224 } },
+        { VK_FORMAT_R8G8_SNORM, 2, { .float32 = { -0.25f, 0.5f } }, { 224, 64, 224, 64 } },
+        { VK_FORMAT_R16G16_SNORM, 1, { .float32 = { -0.25f, 0.5f } }, { 0, 224, 0, 64 } },
+        { VK_FORMAT_R8G8_UNORM, 2, { .float32 = { 0.25f, 0.75f } }, { 64, 191, 64, 191 } },
+        { VK_FORMAT_R16G16_UNORM, 1, { .float32 = { 0.25f, 0.75f } }, { 0, 64, 255, 191 } },
+        { VK_FORMAT_R8G8_UINT, 2, { .uint32 = { 255, 173 } }, { 255, 173, 255, 173 } },
+        { VK_FORMAT_R16G16_UINT, 1, { .uint32 = { 1, 65534 } }, { 1, 0, 254, 255 } },
+        { VK_FORMAT_R8G8_SINT, 2, { .int32 = { -127, 100 } }, { 129, 100, 129, 100 } },
+        { VK_FORMAT_R16G16_SINT, 1, { .int32 = { -30000, 30000 } }, { 208, 138, 48, 117 } },
+        { VK_FORMAT_R16G16_SFLOAT, 1, { .float32 = { -0.0f, 0x1p-24f } }, { 0, 128, 1, 0 } },
+        { VK_FORMAT_A2B10G10R10_UNORM_PACK32, 1, { .float32 = { 1, 0, 0.5f, 1.0f / 3.0f } }, { 255, 3, 0, 96 } },
+        { VK_FORMAT_A2B10G10R10_UINT_PACK32, 1, { .uint32 = { 1, 2, 3, 2 } }, { 1, 8, 48, 128 } },
+        { VK_FORMAT_B10G11R11_UFLOAT_PACK32, 1, { .float32 = { 1, 0.5f, 2, 1 } }, { 192, 3, 28, 128 } },
+        { VK_FORMAT_R32_UINT, 1, { .uint32 = { 0xaabbccdd } }, { 221, 204, 187, 170 } },
+    };
+    enum { format_count = sizeof formats / sizeof formats[0] };
+    VkImage storage[format_count][2] = {0};
+    VkDeviceMemory storage_memory[format_count];
+    unsigned singles = 0, pairs = 0, integer_pairs = 0, float_pairs = 0, packed10 = 0, packed_float = 0, common_storage = 0;
+    const VkImageUsageFlags transfer = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    for(unsigned i = 0; i < format_count; i++) {
+        VkFormatProperties props;
+        vkGetPhysicalDeviceFormatProperties(physical, formats[i].format, &props);
+        if(!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) continue;
+        VkImageCreateInfo create = alias_image;
+        create.format = formats[i].format;
+        create.extent = (VkExtent3D){ formats[i].width, 1, 1 };
+        create.usage = transfer | VK_IMAGE_USAGE_STORAGE_BIT;
+        if(create_aliased_images(&create, storage[i], 2, &storage_memory[i])) return 1;
+        if(i < 2) singles++;
+        else if(i < 6) pairs++;
+        else if(formats[i].format == VK_FORMAT_R16G16_SFLOAT) float_pairs++;
+        else if(formats[i].format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+            formats[i].format == VK_FORMAT_A2B10G10R10_UINT_PACK32) packed10++;
+        else if(formats[i].format == VK_FORMAT_B10G11R11_UFLOAT_PACK32) packed_float++;
+        else if(formats[i].format == VK_FORMAT_R32_UINT) common_storage++;
+        else integer_pairs++;
+    }
+    VkImage aliases[2];
+    VkDeviceMemory alias_memory;
+    if(create_aliased_images(&alias_image, aliases, 2, &alias_memory)) return 1;
+    const uint8_t alias_expected[16] = { 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255 };
+    const unsigned alias_offset = sizeof expected + 4 * format_count;
+    const VkBufferImageCopy alias_region = { .bufferOffset = alias_offset,
+        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { 2, 2, 1 } };
+    VkImage linear_image = VK_NULL_HANDLE;
+    Buffer linear_backing = {0};
+    const VkImageSubresource linear_subresource = { VK_IMAGE_ASPECT_COLOR_BIT, 1, 1 };
+    VkSubresourceLayout linear_layout = {0};
+    VkFormatProperties linear_props;
+    vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R8_UNORM, &linear_props);
+    if(linear_props.linearTilingFeatures & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT)
+    {
+        const VkImageCreateInfo create = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .format = VK_FORMAT_R8_UNORM,
+            .imageType = VK_IMAGE_TYPE_2D, .extent = { 10, 4, 1 }, .mipLevels = 2, .arrayLayers = 2,
+            .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_LINEAR, .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT };
+        CHECK(vkCreateImage(device, &create, 0, &linear_image));
+        VkMemoryRequirements req;
+        vkGetImageMemoryRequirements(device, linear_image, &req);
+        vkGetImageSubresourceLayout(device, linear_image, &linear_subresource, &linear_layout);
+        EXPECT(linear_layout.offset > 0 && (linear_layout.offset | linear_layout.rowPitch) % 4 == 0 &&
+            linear_layout.rowPitch >= 8 && linear_layout.offset + linear_layout.rowPitch + 8 <= req.size,
+            "linear snapshot subresource lies inside its backing allocation");
+        if(failure[0]) return 1;
+        linear_backing = buffer(req.size, 0);
+        CHECK(vkBindImageMemory(device, linear_image, linear_backing.memory, 0));
+    }
+    const unsigned linear_offset = alias_offset + sizeof alias_expected;
+    const VkBufferImageCopy linear_region = { .bufferOffset = linear_offset,
+        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 1 }, .imageExtent = { 5, 2, 1 } };
+    const unsigned planar_offset = linear_offset + 12, luma_offset = planar_offset + sizeof expected;
+    VkImage planar_image = VK_NULL_HANDLE;
+    Buffer planar_backing = {0};
+    VkDeviceSize planar_base = 0;
+    VkSubresourceLayout planes[2];
+    const VkFormat planar_format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+    VkFormatProperties planar_props;
+    vkGetPhysicalDeviceFormatProperties(physical, planar_format, &planar_props);
+    if((planar_props.linearTilingFeatures & (VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT)) ==
+        (VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT))
+    {
+        const VkImageCreateInfo create = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .format = planar_format,
+            .imageType = VK_IMAGE_TYPE_2D, .extent = { 4, 2, 1 }, .mipLevels = 1, .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_LINEAR, .usage = transfer };
+        CHECK(vkCreateImage(device, &create, 0, &planar_image));
+        VkMemoryRequirements req;
+        vkGetImageMemoryRequirements(device, planar_image, &req);
+        planar_base = req.alignment;
+        planar_backing = buffer(planar_base + req.size, 1);
+        CHECK(vkBindImageMemory(device, planar_image, planar_backing.memory, planar_base));
+        for(unsigned i = 0; i < 2; i++)
+        {
+            const VkImageSubresource subresource = { VK_IMAGE_ASPECT_PLANE_0_BIT << i, 0, 0 };
+            vkGetImageSubresourceLayout(device, planar_image, &subresource, &planes[i]);
+        }
+        EXPECT(planes[0].rowPitch >= 4 && planes[0].offset + planes[0].rowPitch + 4 <= req.size &&
+            (planes[1].offset + planar_base) % 4 == 0 && planes[1].offset + 4 <= req.size,
+            "linear plane layouts lie inside the shared memory allocation");
+        if(failure[0]) return 1;
+    }
+    const unsigned disjoint_offset = luma_offset + 8;
+    Buffer upload = buffer(sizeof expected, 1), output = buffer(disjoint_offset + sizeof expected, 1);
+    memcpy(upload.map, expected, sizeof expected);
+    memset(output.map, 0, sizeof expected);
+    VkImage input[2];
+    VkDeviceMemory input_memory;
+    VkImageCreateInfo input_create = alias_image;
+    input_create.format = planar_format;
+    input_create.extent = (VkExtent3D){ 4, 2, 1 };
+    uint32_t family_count = 0;
+    const uint32_t queue_families[] = { 0, 1 };
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, &family_count, 0);
+    if(family_count >= 2)
+    {
+        input_create.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        input_create.queueFamilyIndexCount = 2;
+        input_create.pQueueFamilyIndices = queue_families;
+    }
+    if(create_aliased_images(&input_create, input, 2, &input_memory)) return 1;
+    VkImage disjoint, single_planes[2];
+    VkDeviceMemory plane_memory[2];
+    if(disjoint_plane_aliases(input_create, &disjoint, single_planes, plane_memory)) return 1;
+    const uint32_t split = 4u * 1024 * 1024 - 16384, large_bytes = split + 65536;
+    Buffer large = {0}, large_readback = {0};
+    if(requested_api >= VK_API_VERSION_1_4)
+    {
+        large = buffer(large_bytes, 0);
+        large_readback = buffer(large_bytes, 1);
+        if(!large.buffer || !large_readback.map) return 1;
+    }
+    const VkBufferImageCopy regions[] = {
+        { .imageSubresource = { VK_IMAGE_ASPECT_PLANE_0_BIT, 0, 0, 1 }, .imageExtent = { 4, 2, 1 } },
+        { .bufferOffset = 8, .imageSubresource = { VK_IMAGE_ASPECT_PLANE_1_BIT, 0, 0, 1 }, .imageExtent = { 2, 1, 1 } },
+    };
+    VkCommandBuffer cb = begin();
+    for(unsigned i = 0; i < 2; i++)
+        layout(cb, aliases[i], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    if(large.buffer)
+    {
+        vkCmdFillBuffer(cb, large.buffer, 0, split, 0x01234567u);
+        vkCmdFillBuffer(cb, large.buffer, split, large_bytes - split, 0x89abcdefu);
+    }
+    const VkImageSubresourceRange alias_subresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    const VkClearColorValue alias_color = { .float32 = { 1, 0, 1, 1 } };
+    vkCmdClearColorImage(cb, aliases[0], VK_IMAGE_LAYOUT_GENERAL, &alias_color, 1, &alias_subresource);
+    if(linear_image)
+    {
+        layout(cb, linear_image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        vkCmdFillBuffer(cb, linear_backing.buffer, 0, VK_WHOLE_SIZE, 0x7b7b7b7bu);
+        barrier(cb);
+        for(unsigned row = 0; row < 2; row++)
+            vkCmdFillBuffer(cb, linear_backing.buffer, linear_layout.offset + row * linear_layout.rowPitch, 8, 0x39393939u);
+        barrier(cb);
+    }
+    for(unsigned i = 0; i < 2; i++)
+        layout(cb, input[i], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    vkCmdCopyBufferToImage(cb, upload.buffer, input[0], VK_IMAGE_LAYOUT_GENERAL, 2, regions);
+    for(unsigned i = 0; i < 2; i++)
+        layout(cb, single_planes[i], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    layout(cb, disjoint, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    VkBufferImageCopy single_copy = regions[0];
+    single_copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    vkCmdCopyBufferToImage(cb, upload.buffer, single_planes[0], VK_IMAGE_LAYOUT_GENERAL, 1, &single_copy);
+    vkCmdCopyBufferToImage(cb, upload.buffer, disjoint, VK_IMAGE_LAYOUT_GENERAL, 1, &regions[1]);
+    if(planar_image)
+    {
+        layout(cb, planar_image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        vkCmdFillBuffer(cb, planar_backing.buffer, 0, VK_WHOLE_SIZE, 0x7b7b7b7bu);
+        barrier(cb);
+        vkCmdCopyBufferToImage(cb, upload.buffer, planar_image, VK_IMAGE_LAYOUT_GENERAL, 1, regions);
+        barrier(cb);
+        vkCmdUpdateBuffer(cb, planar_backing.buffer, planar_base + planes[1].offset, 4, expected + 8);
+        barrier(cb);
+        if(linear_image)
+        {
+            const VkImageCopy luma = { .srcSubresource = regions[0].imageSubresource,
+                .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .extent = { 4, 2, 1 } };
+            vkCmdCopyImage(cb, planar_image, VK_IMAGE_LAYOUT_GENERAL, linear_image, VK_IMAGE_LAYOUT_GENERAL, 1, &luma);
+        }
+    }
+    for(unsigned i = 0; i < format_count; i++) {
+        if(!storage[i][0]) continue;
+        const VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        for(unsigned j = 0; j < 2; j++)
+            layout(cb, storage[i][j], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        vkCmdClearColorImage(cb, storage[i][0], VK_IMAGE_LAYOUT_GENERAL, &formats[i].clear, 1, &range);
+    }
+    CHECK(run(cb));
+    vkDestroyImage(device, single_planes[0], 0);
+    buffer_free(&upload);
+
+    VkSemaphoreTypeCreateInfo type = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+        .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE, .initialValue = 1 };
+    VkSemaphoreCreateInfo create = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &type };
+    VkSemaphore timeline;
+    CHECK(vkCreateSemaphore(device, &create, 0, &timeline));
+    VkFenceCreateInfo fence_info = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    VkFence fence;
+    CHECK(vkCreateFence(device, &fence_info, 0, &fence));
+    cb = begin();
+    if(large.buffer)
+    {
+        const VkBufferCopy copy = { .size = large_bytes };
+        barrier(cb);
+        vkCmdCopyBuffer(cb, large.buffer, large_readback.buffer, 1, &copy);
+    }
+    vkCmdCopyImageToBuffer(cb, aliases[1], VK_IMAGE_LAYOUT_GENERAL, output.buffer, 1, &alias_region);
+    if(linear_image) vkCmdCopyImageToBuffer(cb, linear_image, VK_IMAGE_LAYOUT_GENERAL, output.buffer, 1, &linear_region);
+    vkCmdCopyImageToBuffer(cb, input[1], VK_IMAGE_LAYOUT_GENERAL, output.buffer, 2, regions);
+    VkBufferImageCopy disjoint_luma = regions[0], disjoint_chroma = regions[1];
+    disjoint_luma.bufferOffset += disjoint_offset;
+    disjoint_chroma.bufferOffset += disjoint_offset;
+    disjoint_chroma.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    vkCmdCopyImageToBuffer(cb, disjoint, VK_IMAGE_LAYOUT_GENERAL, output.buffer, 1, &disjoint_luma);
+    vkCmdCopyImageToBuffer(cb, single_planes[1], VK_IMAGE_LAYOUT_GENERAL, output.buffer, 1, &disjoint_chroma);
+    if(planar_image)
+    {
+        const VkBufferImageCopy planar_regions[] = {
+            { .bufferOffset = planar_offset, .imageSubresource = regions[0].imageSubresource, .imageExtent = { 4, 2, 1 } },
+            { .bufferOffset = planar_offset + 8, .imageSubresource = regions[1].imageSubresource, .imageExtent = { 2, 1, 1 } },
+        };
+        vkCmdCopyImageToBuffer(cb, planar_image, VK_IMAGE_LAYOUT_GENERAL, output.buffer, 2, planar_regions);
+        if(linear_image)
+        {
+            const VkBufferImageCopy luma = { .bufferOffset = luma_offset,
+                .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { 4, 2, 1 } };
+            vkCmdCopyImageToBuffer(cb, linear_image, VK_IMAGE_LAYOUT_GENERAL, output.buffer, 1, &luma);
+        }
+    }
+    for(unsigned i = 0; i < format_count; i++) {
+        if(!storage[i][0]) continue;
+        const VkBufferImageCopy copy = { .bufferOffset = sizeof expected + 4 * i,
+            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { formats[i].width, 1, 1 } };
+        vkCmdCopyImageToBuffer(cb, storage[i][1], VK_IMAGE_LAYOUT_GENERAL, output.buffer, 1, &copy);
+    }
+    barrier(cb);
+    CHECK(vkEndCommandBuffer(cb));
+    const uint64_t wait = 2, signal = 3;
+    const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkTimelineSemaphoreSubmitInfo values = { .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+        .waitSemaphoreValueCount = 1, .pWaitSemaphoreValues = &wait, .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &signal };
+    VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &values, .waitSemaphoreCount = 1,
+        .pWaitSemaphores = &timeline, .pWaitDstStageMask = &stage, .commandBufferCount = 1, .pCommandBuffers = &cb,
+        .signalSemaphoreCount = 1, .pSignalSemaphores = &timeline };
+    CHECK(vkQueueSubmit(queue, 1, &submit, fence));
+    EXPECT(vkGetFenceStatus(device, fence) == VK_NOT_READY, "YCbCr copy must wait on the timeline");
+    printf("VKTEST ycbcr snapshot waiting\n");
+    while(access("/tmp/venus-ycbcr-resume", 0)) usleep(50000);
+    VkPhysicalDeviceDriverProperties restored_driver = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
+    VkPhysicalDeviceProperties2 restored = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &restored_driver };
+    vkGetPhysicalDeviceProperties2(physical, &restored);
+    const uint32_t version = restored.properties.apiVersion;
+    printf("VKTEST restored driver %u %s, device %s, Vulkan %u.%u.%u\n", (unsigned)restored_driver.driverID,
+        restored_driver.driverName, restored.properties.deviceName, VK_API_VERSION_MAJOR(version),
+        VK_API_VERSION_MINOR(version), VK_API_VERSION_PATCH(version));
+    EXPECT(vkGetFenceStatus(device, fence) == VK_NOT_READY, "restored YCbCr copy must still wait");
+    VkSemaphoreSignalInfo host = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = timeline, .value = wait };
+    PFN_vkSignalSemaphore host_signal = (PFN_vkSignalSemaphore)vkGetDeviceProcAddr(device, "vkSignalSemaphore");
+    PFN_vkGetSemaphoreCounterValue get_counter = (PFN_vkGetSemaphoreCounterValue)vkGetDeviceProcAddr(device, "vkGetSemaphoreCounterValue");
+    if(!host_signal || !get_counter) return 1;
+    CHECK(host_signal(device, &host));
+    CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, 30000000000ull));
+    uint64_t counter;
+    CHECK(get_counter(device, timeline, &counter));
+    EXPECT(counter == signal, "restored timeline has the wrong value");
+    EXPECT(!memcmp(output.map, expected, sizeof expected), "restored YCbCr plane bytes differ");
+    EXPECT(!memcmp(output.map + disjoint_offset, expected, sizeof expected), "restored independently bound plane aliases differ");
+    EXPECT(!memcmp(output.map + alias_offset, alias_expected, sizeof alias_expected), "restored alias image bytes differ");
+    if(linear_image) for(unsigned i = 0; i < 10; i++)
+        EXPECT(output.map[linear_offset + i] == 0x39, "restored buffer-backed linear image bytes differ");
+    if(planar_image)
+    {
+        const uint8_t *luma = planar_backing.map + planar_base + planes[0].offset;
+        EXPECT(!memcmp(output.map + planar_offset, expected, sizeof expected), "restored linear plane bytes differ");
+        EXPECT(!memcmp(luma, expected, 4) && !memcmp(luma + planes[0].rowPitch, expected + 4, 4),
+            "restored planar alias buffer luma differs");
+        if(planes[0].rowPitch > 4) EXPECT(luma[4] == 0x7b, "image copy overwrote the shared row padding");
+        if(linear_image) EXPECT(!memcmp(output.map + luma_offset, expected, 8), "restored linear image plane copy differs");
+    }
+    for(unsigned i = 0; i < format_count; i++) {
+        if(!storage[i][0]) continue;
+        EXPECT(!memcmp((uint8_t *)output.map + sizeof expected + 4 * i, formats[i].bytes, 4),
+            "restored storage image clear bytes differ");
+    }
+    if(large.buffer)
+    {
+        const uint32_t *words = (const uint32_t *)large_readback.map;
+        for(unsigned i = 0; i < large_bytes / 4; i++)
+            if(words[i] != (i < split / 4 ? 0x01234567u : 0x89abcdefu))
+            {
+                printf("VKTEST restored buffer mismatch at byte %u\n", 4 * i);
+                return 1;
+            }
+        printf("VKTEST restored buffer bytes=%u\n", large_bytes);
+        buffer_free(&large_readback);
+        buffer_free(&large);
+    }
+    if(failure[0]) { printf("VKTEST ycbcr snapshot FAIL %s\n", failure); return 1; }
+    printf("VKTEST ycbcr snapshot ok planes=2 bytes=12 timeline=3\n");
+    printf("VKTEST disjoint plane alias snapshot ok planes=2 bytes=12\n");
+    printf("VKTEST optimal plane alias snapshot ok handles=2 families=%u bytes=12\n", family_count >= 2 ? 2 : 1);
+    printf("VKTEST storage-format alias snapshot ok formats=%u\n",
+        singles + pairs + integer_pairs + float_pairs + packed10 + packed_float + common_storage);
+    if(singles) printf("VKTEST snorm snapshot ok formats=%u bytes=%u\n", singles, 4 * singles);
+    if(pairs) printf("VKTEST normalized RG snapshot ok formats=%u bytes=%u\n", pairs, 4 * pairs);
+    if(integer_pairs) printf("VKTEST integer RG snapshot ok formats=%u bytes=%u\n", integer_pairs, 4 * integer_pairs);
+    if(float_pairs) printf("VKTEST float RG snapshot ok formats=%u bytes=%u\n", float_pairs, 4 * float_pairs);
+    if(packed10) printf("VKTEST RGB10A2 snapshot ok formats=%u bytes=%u\n", packed10, 4 * packed10);
+    if(packed_float) printf("VKTEST R11G11B10 snapshot ok formats=%u bytes=%u\n", packed_float, 4 * packed_float);
+    printf("VKTEST image alias snapshot ok views=2 bytes=%zu\n", sizeof alias_expected);
+    if(linear_image) printf("VKTEST linear buffer alias snapshot ok mip=1 layer=1 bytes=10\n");
+    if(planar_image) printf("VKTEST linear plane alias snapshot ok planes=2 bytes=12 copied=%u\n", linear_image ? 8 : 0);
+    vkDestroyFence(device, fence, 0);
+    vkDestroySemaphore(device, timeline, 0);
+    vkFreeCommandBuffers(device, pool, 1, &cb);
+    buffer_free(&output);
+    vkDestroyImage(device, input[0], 0);
+    vkDestroyImage(device, input[1], 0);
+    vkFreeMemory(device, input_memory, 0);
+    vkDestroyImage(device, disjoint, 0);
+    vkDestroyImage(device, single_planes[1], 0);
+    for(unsigned i = 0; i < 2; i++) vkFreeMemory(device, plane_memory[i], 0);
+    if(planar_image)
+    {
+        vkDestroyImage(device, planar_image, 0);
+        buffer_free(&planar_backing);
+    }
+    vkDestroyImage(device, aliases[0], 0);
+    vkDestroyImage(device, aliases[1], 0);
+    vkFreeMemory(device, alias_memory, 0);
+    if(linear_image) { vkDestroyImage(device, linear_image, 0); buffer_free(&linear_backing); }
+    for(unsigned i = 0; i < format_count; i++) if(storage[i][0])
+    {
+        vkDestroyImage(device, storage[i][0], 0);
+        vkDestroyImage(device, storage[i][1], 0);
+        vkFreeMemory(device, storage_memory[i], 0);
+    }
+    vkDestroyCommandPool(device, pool, 0);
+    vkDestroyDevice(device, 0);
+    vkDestroyInstance(instance, 0);
+    return 0;
 }
 
 static int test_bc_textures(void)
@@ -1343,7 +2390,8 @@ static int test_bc_textures(void)
     for(uint32_t i = 0; i < sizeof formats / sizeof formats[0]; i++)
     {
         VkImageFormatProperties properties;
-        CHECK(vkGetPhysicalDeviceImageFormatProperties(physical, formats[i], VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &properties));
+        CHECK(vkGetPhysicalDeviceImageFormatProperties(physical, formats[i], VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage,
+            VK_IMAGE_CREATE_ALIAS_BIT, &properties));
         uint8_t bytes[64] = { 0 };
         const uint32_t stride = i ? 16 : 8;
         for(uint32_t j = 0; j < 4; j++)
@@ -1355,8 +2403,9 @@ static int test_bc_textures(void)
             rgb[0] = colors[j] & 0xff;
             rgb[1] = colors[j] >> 8;
         }
-        if(test_texture_format(formats[i], 8, bytes, 4 * stride) || failure[0]) return 1;
+        if(test_texture_format(formats[i], 8, bytes, 4 * stride, 1) || failure[0]) return 1;
     }
+    printf("VKTEST BC alias ok sampled=3\n");
     return 0;
 }
 
@@ -1515,6 +2564,145 @@ static int test_strong_cas(void)
     buffer_free(&storage);
     return !!failure[0];
 }
+
+static int test_ordered_cas(void)
+{
+    Buffer storage = buffer(56, 1), readback = buffer(56, 1);
+    const uint32_t initial[14] = { 0, 7, 77, (uint32_t)-23 };
+    memcpy(storage.map, initial, sizeof initial);
+    VkDescriptorPool descriptors;
+    VkDescriptorSet set;
+    const VkShaderModule cs = shader(SPV_device_ordered_cas_comp, sizeof SPV_device_ordered_cas_comp);
+    Pipeline p = fill_pipeline_shader(&storage, &descriptors, &set, cs, 0);
+    if(!p.pipeline) return 1;
+    VkCommandBuffer cb = begin();
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, 1, &set, 0, 0);
+    vkCmdDispatch(cb, 4, 1, 1);
+    barrier(cb);
+    const VkBufferCopy region = { .size = sizeof initial };
+    vkCmdCopyBuffer(cb, storage.buffer, readback.buffer, 1, &region);
+    CHECK(run(cb));
+    const uint32_t *words = (const uint32_t *)readback.map;
+    const uint32_t checksum = (uint32_t)-23;
+    EXPECT(words[0] == (uint32_t)-1 && words[1] == (uint32_t)-19 && words[2] == 77 && words[3] == checksum &&
+        words[4] == 77 && words[5] == checksum && words[6] == 0 && words[7] == 7, "signed min, ordered copy and device CAS release");
+    unsigned acquired = 0;
+    for(unsigned i = 8; i < 14; i += 2)
+    {
+        EXPECT((words[i] == 77 && words[i + 1] == checksum) ||
+            (driver_id != VK_DRIVER_ID_MESA_VENUS && words[i] == 0 && words[i + 1] == 0), "device acquire on CAS failure");
+        acquired += words[i] == 77;
+    }
+    if(!failure[0]) printf("VKTEST ordered CAS ok workgroups=4 acquired=%u payload=77 stride=8 copy=8 signedMin=-19\n", acquired);
+    vkDestroyDescriptorPool(device, descriptors, 0);
+    pipeline_free(&p);
+    vkDestroyShaderModule(device, cs, 0);
+    buffer_free(&readback);
+    buffer_free(&storage);
+    return !!failure[0];
+}
+
+static int test_workgroup_memory_order(void)
+{
+    enum { groups = 4, lanes = 4, words = 100, bytes = words * sizeof(uint32_t) };
+    Buffer storage = buffer(bytes, 1), readback = buffer(bytes, 1);
+    memset(storage.map, 0, bytes);
+    VkDescriptorPool descriptors;
+    VkDescriptorSet set;
+    VkShaderModule cs = shader(SPV_device_workgroup_memory_comp, sizeof SPV_device_workgroup_memory_comp);
+    Pipeline p = fill_pipeline_shader(&storage, &descriptors, &set, cs, 0);
+    if(!p.pipeline) return 1;
+    VkCommandBuffer cb = begin();
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, 1, &set, 0, 0);
+    vkCmdDispatch(cb, groups, 1, 1);
+    barrier(cb);
+    const VkBufferCopy copy = { .size = bytes };
+    vkCmdCopyBuffer(cb, storage.buffer, readback.buffer, 1, &copy);
+    CHECK(run(cb));
+    const uint32_t *out = (const uint32_t *)readback.map;
+    unsigned prior = 0, acquired = 0;
+    for(unsigned g = 0; g < groups; g++) {
+        EXPECT(out[32 + g] == 256 + g, "device-scope atomic exchange must publish each flag");
+        for(unsigned lane = 0; lane < lanes; lane++) {
+            const unsigned index = g * lanes + lane, peer = (lane + 1) % lanes;
+            EXPECT(out[index] == (g + 1) * 100 + lane &&
+                out[16 + index] == g * 10 + (g + 1) * 100 + 2 * peer, "workgroup and storage payload after device-scope control barrier");
+            const uint32_t observed = out[36 + index];
+            if(g == 0) EXPECT(observed == 0, "first group has no predecessor");
+            else {
+                EXPECT(observed == 255 + g || (driver_id != VK_DRIVER_ID_MESA_VENUS && observed == 0), "earlier workgroup flag");
+                prior += observed != 0;
+            }
+            const unsigned watched = g * lanes + peer;
+            const uint32_t payload = out[84 + index];
+            EXPECT(out[52 + index] == 1024 + index && out[68 + index] == 4096 + index, "each lane releases its payload");
+            EXPECT(payload == 4096 + watched || (driver_id != VK_DRIVER_ID_MESA_VENUS && !payload),
+                "acquire of another lane's flag must make its payload visible");
+            acquired += payload != 0;
+        }
+    }
+    if(!failure[0]) printf("VKTEST workgroup memory ok groups=4 lanes=4 prior=%u acquired=%u bytes=%u\n",
+        prior, acquired, (unsigned)bytes);
+    vkDestroyDescriptorPool(device, descriptors, 0);
+    pipeline_free(&p);
+    vkDestroyShaderModule(device, cs, 0);
+    buffer_free(&readback);
+    buffer_free(&storage);
+    return !!failure[0];
+}
+
+static int divergent_memory_order(int mixed)
+{
+    Buffer storage = buffer(96, 1), readback = buffer(96, 1);
+    memset(storage.map, 0, 96);
+    VkDescriptorPool descriptors;
+    VkDescriptorSet set;
+    if(mixed) for(unsigned i = 0; i < 16; i++) ((uint32_t *)storage.map)[8 + i] = 13 + i * 3;
+    VkShaderModule cs = mixed ? shader(SPV_device_mixed_memory_comp, sizeof SPV_device_mixed_memory_comp) :
+        shader(SPV_device_divergent_memory_comp, sizeof SPV_device_divergent_memory_comp);
+    Pipeline p = fill_pipeline_shader(&storage, &descriptors, &set, cs, 0);
+    if(!p.pipeline) return 1;
+    VkCommandBuffer cb = begin();
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, 1, &set, 0, 0);
+    vkCmdDispatch(cb, 2, 2, 1);
+    barrier(cb);
+    const VkBufferCopy copy = { .size = 96 };
+    vkCmdCopyBuffer(cb, storage.buffer, readback.buffer, 1, &copy);
+    CHECK(run(cb));
+    const uint32_t *out = (const uint32_t *)readback.map;
+    unsigned acquired = 0;
+    for(unsigned group = 0; group < 4; group++)
+    {
+        EXPECT(out[group] == 1 && out[4 + group] == 37 + group, "divergent producer publishes its storage payload");
+        for(unsigned lane = 0; lane < 4; lane++)
+        {
+            const unsigned index = group * 4 + lane, peer = group * 4 + (lane + 3) % 4;
+            const uint32_t carry = mixed ? (13 + 3 * index) + (1 + group % 2) * (13 + 3 * peer) : 0;
+            const uint32_t payload = out[8 + index] - carry;
+            if(!lane) {
+                EXPECT(payload == 0, "producer observes the last lane's value after the barrier");
+                continue;
+            }
+            EXPECT(payload == 137 + group * 2 || (driver_id != VK_DRIVER_ID_MESA_VENUS && !payload),
+                "divergent acquire sees the workgroup and storage payloads from the same producer");
+            acquired += payload != 0;
+        }
+    }
+    if(!failure[0] && mixed) printf("VKTEST mixed barriers conditionalGroups=2 retainedWords=16 peerReads=24\n");
+    if(!failure[0]) printf("VKTEST %s memory ok grid=2x2 lanes=4 acquired=%u bytes=96\n", mixed ? "mixed" : "divergent", acquired);
+    vkDestroyDescriptorPool(device, descriptors, 0);
+    pipeline_free(&p);
+    vkDestroyShaderModule(device, cs, 0);
+    buffer_free(&readback);
+    buffer_free(&storage);
+    return !!failure[0];
+}
+
+static int test_divergent_memory_order(void) { return divergent_memory_order(0); }
+static int test_mixed_memory_order(void) { return divergent_memory_order(1); }
 
 static int test_local_size_id(void)
 {
@@ -1985,6 +3173,57 @@ static int test_dynamic_rendering(void)
     return 0;
 }
 
+static int test_suspended_resolve(void)
+{
+    PFN_vkCmdBeginRendering begin_rendering = (PFN_vkCmdBeginRendering)vkGetDeviceProcAddr(device, "vkCmdBeginRendering");
+    PFN_vkCmdEndRendering end_rendering = (PFN_vkCmdEndRendering)vkGetDeviceProcAddr(device, "vkCmdEndRendering");
+    if(!begin_rendering || !end_rendering) { EXPECT(0, "core dynamic rendering is required"); return 1; }
+    const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    Image color = image(format, 4, 2, 1, VK_SAMPLE_COUNT_4_BIT, usage);
+    Image resolved = image(format, 4, 2, 1, VK_SAMPLE_COUNT_1_BIT, usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    VkImageView color_view = view_of(&color, VK_IMAGE_ASPECT_COLOR_BIT), resolved_view = view_of(&resolved, VK_IMAGE_ASPECT_COLOR_BIT);
+    const VkRenderingAttachmentInfo attachment = { .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = color_view,
+        .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT, .resolveImageView = resolved_view,
+        .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        .clearValue.color.float32 = { 1, 0, 1, 1 } };
+    VkRenderingInfo info = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .flags = VK_RENDERING_SUSPENDING_BIT,
+        .renderArea = { { 1, 0 }, { 2, 2 } }, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &attachment };
+    VkClearAttachment clear = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .clearValue.color.float32 = { 1, 0, 0, 1 } };
+    VkClearRect rect = { .rect = { { 1, 0 }, { 1, 2 } }, .layerCount = 1 };
+    const VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    const VkClearColorValue green = { .float32 = { 0, 1, 0, 1 } };
+    VkCommandBuffer cb = begin();
+    layout(cb, color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    layout(cb, resolved.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    vkCmdClearColorImage(cb, resolved.image, VK_IMAGE_LAYOUT_GENERAL, &green, 1, &range);
+    barrier(cb);
+    begin_rendering(cb, &info);
+    vkCmdClearAttachments(cb, 1, &clear, 1, &rect);
+    end_rendering(cb);
+    info.flags = VK_RENDERING_RESUMING_BIT;
+    clear.clearValue.color.float32[0] = 0;
+    clear.clearValue.color.float32[2] = 1;
+    rect.rect.offset.x = 2;
+    begin_rendering(cb, &info);
+    vkCmdClearAttachments(cb, 1, &clear, 1, &rect);
+    end_rendering(cb);
+    barrier(cb);
+    Buffer out = buffer(32, 1);
+    const VkBufferImageCopy copy = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { 4, 2, 1 } };
+    vkCmdCopyImageToBuffer(cb, resolved.image, VK_IMAGE_LAYOUT_GENERAL, out.buffer, 1, &copy);
+    CHECK(run(cb));
+    const uint8_t row[16] = { 0, 255, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 0, 255, 0, 255 };
+    EXPECT(!memcmp(out.map, row, 16) && !memcmp(out.map + 16, row, 16), "partial resolve preserves both segments and pixels outside the render area");
+    if(!failure[0]) printf("VKTEST suspended resolve ok samples=4 segments=2 bytes=32\n");
+    buffer_free(&out);
+    vkDestroyImageView(device, resolved_view, 0);
+    vkDestroyImageView(device, color_view, 0);
+    image_free(&resolved);
+    image_free(&color);
+    return !!failure[0];
+}
+
 static int test_capabilities(void)
 {
     VkPhysicalDeviceVulkan13Features core13 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
@@ -2153,6 +3392,14 @@ static int test_host_query_reset(void)
 #include "vktest_private_data.h"
 #include "vktest_sample_rate.h"
 #include "vktest_fragment_atomics.h"
+#include "vktest_stage_order_depth.h"
+#include "vktest_stage_order_stencil.h"
+#include "vktest_stage_image.h"
+#include "vktest_stage_high_sets.h"
+#include "vktest_storage_image_atomics.h"
+#include "vktest_compute_image_atomics.h"
+#include "vktest_storage_sampling.h"
+#include "vktest_host_copy_formats.h"
 
 static const struct { const char *name; int (*run)(void); int opt_in; } TESTS[] = {
     { "capabilities", test_capabilities },
@@ -2161,9 +3408,11 @@ static const struct { const char *name; int (*run)(void); int opt_in; } TESTS[] 
     { "fill-update", test_fill_update },
     { "image-roundtrip", test_image_roundtrip },
     { "image-mip-region", test_image_mip_region },
+    { "large-array-layers", test_large_array_layers, 1 },
     { "clear-color", test_clear_color },
     { "clear-depth", test_clear_depth },
     { "copy-image", test_copy_image },
+    { "storage-blit", test_storage_blit, 1 },
     { "blit", test_blit },
     { "resolve", test_resolve },
     { "fence", test_fence },
@@ -2180,6 +3429,39 @@ static const struct { const char *name; int (*run)(void); int opt_in; } TESTS[] 
     { "bc-textures", test_bc_textures, 1 },
     { "compute", test_compute },
     { "strong-cas", test_strong_cas, 1 },
+    { "ordered-cas", test_ordered_cas, 1 },
+    { "workgroup-memory-order", test_workgroup_memory_order, 1 },
+    { "divergent-memory-order", test_divergent_memory_order, 1 },
+    { "mixed-memory-order", test_mixed_memory_order, 1 },
+    { "stage-memory-order", test_stage_ordering, 1 },
+    { "stage-memory-order-image", test_stage_ordering_image, 1 },
+    { "stage-memory-order-high-sets", test_stage_ordering_high_sets, 1 },
+    { "stage-memory-order-merged-sets", test_stage_ordering_merged_sets, 1 },
+    { "storage-image-atomics", test_storage_image_atomics, 1 },
+    { "storage-image-atomics-msaa", test_storage_image_atomics_msaa, 1 },
+    { "compute-image-atomics", test_compute_image_atomics, 1 },
+    { "storage-sampling", test_storage_sampling, 1 },
+    { "host-image-copy-formats", test_host_image_copy_formats, 1 },
+    { "stage-memory-order-indexed", test_stage_ordering_indexed, 1 },
+    { "stage-memory-order-reverse", test_stage_ordering_reverse, 1 },
+    { "stage-memory-order-serial", test_stage_ordering_serial, 1 },
+    { "stage-memory-order-connected", test_stage_ordering_connected, 1 },
+    { "stage-memory-order-topology", test_stage_ordering_dynamic_topology, 1 },
+    { "stage-memory-order-depth", test_stage_ordering_depth, 1 },
+    { "stage-memory-order-queries", test_stage_ordering_queries, 1 },
+    { "stage-memory-order-stencil", test_stage_ordering_stencil, 1 },
+    { "stage-memory-order-coverage", test_stage_coverage, 1 },
+    { "stage-memory-order-coverage-shared", test_stage_coverage_shared, 1 },
+    { "stage-memory-order-fences", test_stage_coverage_fences, 1 },
+    { "stage-memory-order-coverage-large", test_stage_coverage_large, 1 },
+    { "stage-memory-order-bidirectional", test_stage_ordering_bidirectional, 1 },
+    { "stage-memory-order-indirect", test_stage_ordering_indirect, 1 },
+    { "image-memory-alias", test_image_memory_alias, 1 },
+    { "mutable-image-alias", test_mutable_image_alias, 1 },
+    { "multisample-image-alias", test_multisample_image_alias, 1 },
+    { "linear-memory-alias", test_linear_memory_alias, 1 },
+    { "linear-uint-alias", test_linear_uint_alias, 1 },
+    { "linear-subresource-alias", test_linear_subresource_alias, 1 },
     { "local-size-id", test_local_size_id, 1 },
     { "clear-attachments", test_clear_attachments },
     { "vkcube-shaders", test_vkcube_shaders },
@@ -2189,6 +3471,7 @@ static const struct { const char *name; int (*run)(void); int opt_in; } TESTS[] 
     { "mipmaps", test_mipmaps },
     { "storage-image", test_storage_image },
     { "dynamic-rendering", test_dynamic_rendering },
+    { "suspended-resolve", test_suspended_resolve, 1 },
     { "sync2", test_sync2, 1 },
     { "separate-depth-stencil", test_separate_layouts, 1 },
     { "private-data", test_private_data, 1 },
@@ -2201,7 +3484,8 @@ static const struct { const char *name; int (*run)(void); int opt_in; } TESTS[] 
 
 int main(int argc, char **argv, char **envp)
 {
-    if(argc == 2 && !strcmp(argv[1], "--descriptor-pressure")) return descriptor_pressure();
+    if(argc == 2 && !strcmp(argv[1], "--descriptor-pressure")) return descriptor_pressure(0);
+    if(argc == 2 && !strcmp(argv[1], "--descriptor-counts")) return descriptor_pressure(1);
     if(argc == 2 && !strcmp(argv[1], "--address-snapshot")) { address_probe = 1; setvbuf(stdout, 0, 2, 0); return address_snapshot(); }
     if(argc == 2 && !strcmp(argv[1], "--address-copy")) { address_probe = 1; return address_copy(0); }
     if(argc == 2 && !strcmp(argv[1], "--address-copy-struct")) { address_probe = 1; return address_copy(1); }
@@ -2244,7 +3528,6 @@ int main(int argc, char **argv, char **envp)
         vkDestroyInstance(instance, 0);
         return error;
     }
-    if(argc == 2 && !strcmp(argv[1], "--host-image-copy")) { host_copy_probe = 1; return host_image_copy(); }
     if(argc == 2 && !strcmp(argv[1], "--transfer-queue")) { transfer_queue_probe = 1; return test_transfer_queue(); }
     // ("list": the tests' names, one a line, without a device)
     if(argc >= 2 && !strcmp(argv[1], "list"))
@@ -2276,6 +3559,17 @@ int main(int argc, char **argv, char **envp)
         else break;
         first_case += 2;
     }
+    if(argc == first_case + 1 && !strcmp(argv[first_case], "--host-image-copy"))
+    {
+        host_copy_probe = 1;
+        printf("VKTEST requested Vulkan 1.%u\n", VK_API_VERSION_MINOR(requested_api));
+        return host_image_copy();
+    }
+    if(argc == first_case + 1 && !strcmp(argv[first_case], "--ycbcr-snapshot"))
+    {
+        if(first_case == 1) requested_api = VK_API_VERSION_1_3;
+        return ycbcr_snapshot();
+    }
     unsigned selected[sizeof TESTS / sizeof TESTS[0]] = { 0 };
     for(int j = first_case; j < argc; j++)
     {
@@ -2292,7 +3586,27 @@ int main(int argc, char **argv, char **envp)
         if(TESTS[i].run == test_local_size_id) maintenance4_probe = 1;
         if(TESTS[i].run == test_sample_rate_shading) sample_rate_probe = 1;
         if(TESTS[i].run == test_non_solid_index) non_solid_index_probe = 1;
-        if(TESTS[i].run == test_strong_cas) memory_model_probe = device_scope_probe = 1;
+        if(TESTS[i].run == test_compute_image_atomics) compute_image_atomic_probe = 1;
+        if(TESTS[i].run == test_storage_sampling) storage_sampling_probe = 1;
+        if(TESTS[i].run == test_host_image_copy_formats) host_copy_probe = 1;
+        if(TESTS[i].run == test_strong_cas || TESTS[i].run == test_ordered_cas ||
+            TESTS[i].run == test_workgroup_memory_order || TESTS[i].run == test_divergent_memory_order ||
+            TESTS[i].run == test_mixed_memory_order)
+            memory_model_probe = device_scope_probe = 1;
+        if(TESTS[i].run == test_stage_coverage) memory_model_probe = device_scope_probe = fragment_atomic_probe = 1;
+        if(TESTS[i].run == test_storage_image_atomics || TESTS[i].run == test_storage_image_atomics_msaa)
+            fragment_atomic_probe = stage_ordering_probe = 1;
+        if(TESTS[i].run == test_stage_ordering_connected) connected_color_probe = 1;
+        if(TESTS[i].run == test_stage_ordering_indirect && requested_api >= VK_API_VERSION_1_4) multi_draw_probe = 1;
+        if(TESTS[i].run == test_stage_ordering || TESTS[i].run == test_stage_ordering_image ||
+            TESTS[i].run == test_stage_ordering_high_sets || TESTS[i].run == test_stage_ordering_merged_sets ||
+            TESTS[i].run == test_stage_ordering_indexed ||
+            TESTS[i].run == test_stage_coverage_shared || TESTS[i].run == test_stage_ordering_reverse || TESTS[i].run == test_stage_ordering_indirect ||
+            TESTS[i].run == test_stage_ordering_bidirectional || TESTS[i].run == test_stage_ordering_serial ||
+            TESTS[i].run == test_stage_ordering_connected || TESTS[i].run == test_stage_ordering_dynamic_topology ||
+            TESTS[i].run == test_stage_ordering_depth || TESTS[i].run == test_stage_ordering_queries ||
+            TESTS[i].run == test_stage_ordering_stencil)
+            memory_model_probe = device_scope_probe = fragment_atomic_probe = stage_ordering_probe = 1;
     }
     printf("VKTEST requested Vulkan 1.%u\n", VK_API_VERSION_MINOR(requested_api));
     if(setup()) return 1;
@@ -2313,7 +3627,7 @@ int main(int argc, char **argv, char **envp)
         if(error || failure[0])
         {
             failures++;
-            printf("VKTEST %s FAIL %s\n", TESTS[i].name, error ? "(an API call failed)" : failure);
+            printf("VKTEST %s FAIL %s\n", TESTS[i].name, failure[0] ? failure : "(an API call failed)");
         }
         else printf("VKTEST %s ok\n", TESTS[i].name);
         fflush(0);

@@ -10,7 +10,7 @@
 // GL_CHROME selects the browser. Frames on the socket: a type byte, then
 //   1 submit: seq (u32), the batch      2 reset      7 submit of a GX batch
 //   3 write: offset (u32), the bytes    4 done: seq (u32)
-//   5 lost: the reason (UTF-8)          6 ready: optional Vulkan profile capability bits (u8)
+//   5 lost: the reason (UTF-8)          6 ready: optional Vulkan profile capability bits (little-endian)
 //   8 log: a line of the renderer's     9 submit of a VX batch (Venus)
 //   10 caps: presentation/BC flags      11 hello: ask for renderer capabilities
 //   12 webgpu_info: actual executor adapter and device properties (JSON)
@@ -24,7 +24,7 @@ import { createHash as create_hash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-const TYPES = { submit: 1, reset: 2, write: 3, done: 4, lost: 5, ready: 6, submit_gx: 7, log: 8, submit_vx: 9, caps: 10, hello: 11, webgpu_info: 12, serial_dispatches: 13, helper_query_draws: 14 };
+const TYPES = { submit: 1, reset: 2, write: 3, done: 4, lost: 5, ready: 6, submit_gx: 7, log: 8, submit_vx: 9, caps: 10, hello: 11, webgpu_info: 12, serial_dispatches: 13, helper_query_draws: 14, timestamp_writes: 15, ordered_indirect: 16, ordered_draws: 17, ordered_colors: 18 };
 
 /** One binary WebSocket frame, server to client (not masked) */
 function frame(payload)
@@ -115,21 +115,51 @@ export async function create_remote_renderer(options = {})
     let socket = null, to_device = null, ready_resolve, ready_reject, closing = false;
     const ready = new Promise((resolve, reject) => { ready_resolve = resolve; ready_reject = reject; });
     const stats = { batches: 0, bytes: 0, writes: 0, drawErrors: 0 };
+    const lost = reason => {
+        if(closing || stats.lost) return;
+        stats.lost = { reason, at: new Date().toISOString(), batches: stats.batches };
+        ready_reject(new Error(reason));
+        if(options.on_log) options.on_log("[webgpu-host] GPUDevice lost: " + reason);
+        if(to_device) to_device({ type: "lost", reason });
+    };
     let webgpu = null;
     const executable = process.env.GL_CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
     const software = process.env.GL_SWIFTSHADER === "1";
     const version = options.webgpu_info ? spawnSync(executable, ["--version"], { encoding: "utf8" }).stdout?.trim() : undefined;
     if(options.webgpu_info) stats.vxBatches = 0;
 
+    // A lengthy CTS run can request the translator well after loading the
+    // renderer script. Serve both from the same captured build throughout.
+    const assets = new Map();
+    if(options.pin_venus_build)
+    {
+        // Keep diagnostic builds separate from a running mustpass campaign.
+        const build = path.resolve(root, process.env.GPU_VENUS_BUILD_DIR || "build/glbridge");
+        const manifest = JSON.parse(fs.readFileSync(path.join(build, "manifest.json"), "utf8"));
+        stats.rendererSha256 = {};
+        for(const name of ["libv86-webgpu.js", "vx_naga.wasm"])
+        {
+            const file = path.join(root, "build/glbridge", name);
+            const data = fs.readFileSync(path.join(build, name));
+            const digest = create_hash("sha256").update(data).digest("hex");
+            if(manifest.venusSha256?.[name] !== digest)
+                throw new Error("Venus renderer build is incomplete or changed during startup: " + name);
+            assets.set(file, data);
+            stats.rendererSha256[name] = digest;
+        }
+    }
+
     const server = http.createServer((req, res) => {
         if(new URL(req.url,"http://localhost").pathname==="/favicon.ico") {res.writeHead(204).end();return;}
         const file = path.resolve(root, "." + new URL(req.url, "http://localhost").pathname);
         if(!file.startsWith(root + path.sep)) { res.writeHead(403).end(); return; }
-        fs.readFile(file, (error, data) => {
+        const send = (error, data) => {
             if(error) { res.writeHead(404).end(); return; }
             res.setHeader("Content-Type", /\.(js|mjs)$/.test(file) ? "text/javascript" : file.endsWith(".wasm") ? "application/wasm" : "text/html");
             res.end(data);
-        });
+        };
+        if(assets.has(file)) send(null, assets.get(file));
+        else fs.readFile(file, send);
     });
     server.on("upgrade", (req, connection) => {
         const accept = create_hash("sha1").update(req.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
@@ -139,7 +169,27 @@ export async function create_remote_renderer(options = {})
         connection.on("data", frame_reader(message => {
             if(!message) return;
             const type = message[0];
-            if(type === TYPES.ready) { ready_resolve(message[1] || 0); return; }
+            if(type === TYPES.ready) { ready_resolve((message[1] || 0) | (message[2] || 0) << 8); return; }
+            if(type === TYPES.timestamp_writes && message.length === 5)
+            {
+                stats.timestampWrites = (stats.timestampWrites || 0) + message.readUInt32LE(1);
+                return;
+            }
+            if(type === TYPES.ordered_colors && message.length === 5)
+            {
+                stats.orderedColorDraws = (stats.orderedColorDraws || 0) + message.readUInt32LE(1);
+                return;
+            }
+            if(type === TYPES.ordered_draws && message.length === 5)
+            {
+                stats.stageOrderedDraws = (stats.stageOrderedDraws || 0) + message.readUInt32LE(1);
+                return;
+            }
+            if(type === TYPES.ordered_indirect && message.length === 5)
+            {
+                stats.stageOrderedIndirectCommands = (stats.stageOrderedIndirectCommands || 0) + message.readUInt32LE(1);
+                return;
+            }
             if(type === TYPES.log)
             {
                 const line = message.subarray(1).toString();
@@ -163,7 +213,7 @@ export async function create_remote_renderer(options = {})
                 webgpu = { ...JSON.parse(message.subarray(1).toString()), version, requestedSwiftShader: software };
                 return;
             }
-            if(type === TYPES.lost) ready_reject(new Error(message.subarray(1).toString()));
+            if(type === TYPES.lost) return lost(message.subarray(1).toString());
             if(!to_device) return;
             if(type === TYPES.write)
             {
@@ -175,15 +225,9 @@ export async function create_remote_renderer(options = {})
                 const flags=message.readUInt32LE(1);
                 to_device({ "type":"caps", "present":!!(flags&1), "textureCompressionBC":!!(flags&2) });
             }
-            else if(type === TYPES.lost) to_device({ "type": "lost", "reason": message.subarray(1).toString() });
         }));
-        connection.on("error", () => {});
-        connection.on("close", () => {
-            if(closing) return;
-            const reason = "GPU renderer connection closed";
-            ready_reject(new Error(reason));
-            if(to_device) to_device({type:"lost", reason});
-        });
+        connection.on("error", error => lost("GPU renderer connection error: " + error.message));
+        connection.on("close", () => lost("GPU renderer connection closed"));
     });
     await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
     const port = server.address().port;
@@ -197,6 +241,9 @@ export async function create_remote_renderer(options = {})
         `http://127.0.0.1:${port}/tests/glbridge/${options.page || "svga_remote_renderer.html"}?ws=ws://127.0.0.1:${port}/renderer` +
             (options.webgpu_info ? "&webgpu_info=1" : "") + (options.serial_compute ? "&serial_compute=1" : "") +
             (options.maintenance4 ? "&maintenance4=1" : "") + (options.depth_clamp ? "&depth_clamp=1" : "") +
+            (options.native_array_layers ? "&native_array_layers=1" : "") +
+            (options.indirect_first_instance ? "&indirect_first_instance=1" : "") +
+            (options.gpu_timestamps ? "&gpu_timestamps=1" : "") +
             (options.bc_textures ? "&bc_textures=1" : "") + (options.bc_native ? "&bc_native=1" : "") +
             (options.precise_occlusion ? "&precise_occlusion=1" : "") +
             (options.helper_query ? "&helper_query=1" : "") + (options.clip_distances ? "&clip_distances=1" : ""),
@@ -211,10 +258,9 @@ export async function create_remote_renderer(options = {})
     let stderr = "";
     browser.stderr.on("data", data => { stderr = (stderr + data).slice(-4000); });
     browser.on("error", error => ready_reject(error));
-    browser.on("exit", code => {
-        ready_reject(new Error("Chrome exited (" + code + "): " + stderr));
-        // after that, the device must not wait for it
-        if(!closing && to_device) to_device({ "type": "lost", "reason": "Chrome exited (" + code + ")" });
+    browser.on("exit", (code, signal) => {
+        if(!closing) stats.browserExit = { code, signal, stderr };
+        lost("Chrome exited (" + (signal || code) + "): " + stderr);
     });
     const timer = setTimeout(() => ready_reject(new Error("the renderer page did not come up\n" + stderr)), options.timeout || 30000);
     try
@@ -222,6 +268,16 @@ export async function create_remote_renderer(options = {})
         const features = await ready;
         if(options.maintenance4 && !(features & 1))
             throw new Error("The WebGPU device needs a 1 GiB buffer limit for Venus maintenance4");
+        if(options.native_array_layers && !(features & 32))
+            throw new Error("The WebGPU device needs 2048 native texture array layers");
+        if(options.indirect_first_instance && !(features & 64))
+            throw new Error("The WebGPU device needs indirect-first-instance");
+        if(options.software_half && features & 128)
+            throw new Error("Software half diagnostics require a GPUDevice without shader-f16");
+        if(options.float16 && !(features & 128))
+            throw new Error("The WebGPU device needs shader-f16 for the Venus native f16 experiment");
+        if(options.gpu_timestamps && !(features & 256))
+            throw new Error("The WebGPU device needs timestamp-query for the Venus GPU timestamp experiment");
         if(options.depth_clamp && !(features & 2))
             throw new Error("The WebGPU device needs depth-clip-control for Venus depth clamp");
         if(options.bc_textures && !(features & 4))

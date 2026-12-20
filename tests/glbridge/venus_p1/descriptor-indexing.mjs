@@ -50,11 +50,13 @@ const source = `#version 450
     layout(std430, set=0, binding=6) buffer Writable { uvec4 words; } writable[2];
     layout(std430, set=0, binding=9) buffer Result { uvec4 words[3]; } result;
     void main() {
-        uint index = selector.words.x;
-        uint amount = inputs[index].words.x;
-        uint old = writable[index].words.y;
-        writable[index].words.y = old + amount;
-        result.words[selector.words.y] = uvec4(index, amount, old, writable[index].words.y);
+        for (uint i = 0u; i <= (selector.words.z & 1u); i++) {
+            uint index = selector.words.x;
+            uint amount = inputs[index].words.x;
+            uint old = writable[index].words.y;
+            writable[index].words.y = old + amount;
+            result.words[selector.words.y] = uvec4(index, amount, old, writable[index].words.y);
+        }
     }
 `;
 
@@ -132,7 +134,7 @@ export async function vxRuntimeDescriptorIndexing({ device, check, readBytes })
         return { mode: "emulated", evidence: {
             path: "Vulkan SPIR-V generated from GLSL -> VX block-array scalarization -> Naga WGSL -> WebGPU",
             workgroupSize: [1, 1, 1], descriptorArrayLengths: [2, 2], indices, observed, writable,
-            scope: "Direct loads and stores into fixed uniform and storage buffer arrays with a 32-bit index.",
+            scope: "Loads and stores in a loop into fixed uniform and storage buffer arrays with a 32-bit index.",
         } };
     }
     finally { vx.reset(); }

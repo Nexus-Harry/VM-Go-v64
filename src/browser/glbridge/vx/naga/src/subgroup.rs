@@ -11,6 +11,57 @@ fn emit(out: &mut Vec<u32>, op: Op, args: &[u32]) {
     out.extend_from_slice(args);
 }
 
+fn arithmetic(op: Op) -> bool {
+    (Op::GroupNonUniformIAdd as u32..=Op::GroupNonUniformLogicalXor as u32).contains(&(op as u32))
+}
+
+// The exclusive prefix of lane zero contains no operands. Construct the
+// operation's identity at the SPIR-V type's original width, before widening.
+fn exclusive_identity(op: Op, ty: u32, types: &BTreeMap<u32, (Op, &[u32])>,
+    declarations: &mut Vec<u32>, fresh: &mut impl FnMut() -> u32) -> Result<u32, String> {
+    use Op::*;
+    let &(kind, shape) = types.get(&ty).ok_or("unknown subgroup result type")?;
+    let id = fresh();
+    match (kind, shape) {
+        (TypeVector, &[scalar, count @ 2..=4]) => {
+            let scalar = exclusive_identity(op, scalar, types, declarations, fresh)?;
+            let mut args = vec![ty, id];
+            args.resize(2 + count as usize, scalar);
+            emit(declarations, ConstantComposite, &args);
+        }
+        (TypeBool, []) => emit(declarations, if op == GroupNonUniformLogicalAnd { ConstantTrue } else { ConstantFalse }, &[ty, id]),
+        (TypeInt, &[width @ (8 | 16 | 32 | 64), signed]) => {
+            let mask = u64::MAX >> (64 - width);
+            let sign = 1u64 << (width - 1);
+            let value = match op {
+                GroupNonUniformIMul => 1,
+                GroupNonUniformBitwiseAnd | GroupNonUniformUMin => mask,
+                GroupNonUniformSMin => sign - 1,
+                GroupNonUniformSMax => sign,
+                _ => 0,
+            };
+            let value = if signed == 1 && value & sign != 0 { value | !mask } else { value };
+            let words = [ty, id, value as u32, (value >> 32) as u32];
+            emit(declarations, Constant, &words[..if width == 64 { 4 } else { 3 }]);
+        }
+        (TypeFloat, &[width @ (16 | 32 | 64)]) => {
+            let (one, inf) = match width {
+                16 => (0x3c00, 0x7c00),
+                32 => (0x3f80_0000, 0x7f80_0000),
+                _ => (1f64.to_bits(), f64::INFINITY.to_bits()),
+            };
+            let value = match op {
+                GroupNonUniformFMul => one, GroupNonUniformFMin => inf,
+                GroupNonUniformFMax => inf | (1u64 << (width - 1)), _ => 0,
+            };
+            let words = [ty, id, value as u32, (value >> 32) as u32];
+            emit(declarations, Constant, &words[..if width == 64 { 4 } else { 3 }]);
+        }
+        _ => return Err("unsupported subgroup exclusive scan type".into()),
+    }
+    Ok(id)
+}
+
 pub(super) fn singleton(words: &[u32]) -> Result<Cow<'_, [u32]>, String> {
     use Op::*;
     let mut instructions = Vec::new();
@@ -23,6 +74,7 @@ pub(super) fn singleton(words: &[u32]) -> Result<Cow<'_, [u32]>, String> {
     let mut unsigned = BTreeSet::new();
     let mut private_pointers = BTreeMap::new();
     let mut vector_types = BTreeMap::new();
+    let mut types = BTreeMap::new();
     let mut workgroup_size = None;
     let mut has_group = false;
     while let Some(&head) = rest.first() {
@@ -30,6 +82,9 @@ pub(super) fn singleton(words: &[u32]) -> Result<Cow<'_, [u32]>, String> {
         if n == 0 || n > rest.len() { return Err("invalid subgroup instruction size".into()); }
         let (w, next) = rest.split_at(n);
         let op = Op::from_u32(head & 65535);
+        if let (Some(kind @ (TypeInt | TypeFloat | TypeBool | TypeVector)), [ty, args @ ..]) = (op, &w[1..]) {
+            types.insert(*ty, (kind, args));
+        }
         match (op, &w[1..]) {
             (Some(Decorate), &[id, 11, value]) => match BuiltIn::from_u32(value) {
                 Some(b @ (BuiltIn::SubgroupSize | BuiltIn::SubgroupLocalInvocationId | BuiltIn::SubgroupId | BuiltIn::NumSubgroups)) => { groups.insert(id, b); }
@@ -50,9 +105,9 @@ pub(super) fn singleton(words: &[u32]) -> Result<Cow<'_, [u32]>, String> {
             }
             (Some(TypeVector), &[id, scalar, 4]) => { vector_types.insert(id, scalar); }
             (Some(Constant), &[ty, id, value]) if unsigned.contains(&ty) => { literals.insert(id, value); }
-            (Some(GroupNonUniformElect | GroupNonUniformBroadcast | GroupNonUniformBroadcastFirst |
-                GroupNonUniformBallot | GroupNonUniformInverseBallot | GroupNonUniformBallotBitExtract |
-                GroupNonUniformBallotBitCount | GroupNonUniformBallotFindLSB | GroupNonUniformBallotFindMSB), _) => has_group = true,
+            (Some(op), _) if (GroupNonUniformElect as u32..=GroupNonUniformLogicalXor as u32).contains(&(op as u32)) ||
+                op == GroupNonUniformRotateKHR => has_group = true,
+            (Some(ControlBarrier | MemoryBarrier), [scope, ..]) if literals.get(scope) == Some(&(Scope::Subgroup as u32)) => has_group = true,
             _ => (),
         }
         instructions.push((op, w));
@@ -104,6 +159,7 @@ pub(super) fn singleton(words: &[u32]) -> Result<Cow<'_, [u32]>, String> {
     let mut in_body = false;
     let mut entry_value = None;
     let mut first_block = false;
+    let mut identities = BTreeMap::new();
     let subgroup_scope = |id: &u32| literals.get(id) == Some(&(Scope::Subgroup as u32));
     for (op, w) in instructions {
         let raw = if in_body || op == Some(Function) { in_body = true; &mut body } else { &mut out };
@@ -118,6 +174,10 @@ pub(super) fn singleton(words: &[u32]) -> Result<Cow<'_, [u32]>, String> {
             first_block = false;
         }
         match (op, &w[1..]) {
+            (Some(Capability), &[cap]) if cap == spirv::Capability::GroupNonUniformRotateKHR as u32 ||
+                cap == spirv::Capability::GroupNonUniformClustered as u32 => (),
+            (Some(Extension), name) if name.iter().flat_map(|word| word.to_le_bytes()).take_while(|&byte| byte != 0)
+                .eq(b"SPV_KHR_subgroup_rotate".iter().copied()) => (),
             (Some(EntryPoint), a) => {
                 let end = a[2..].iter().position(|x| x.to_le_bytes().contains(&0)).ok_or("invalid entry name")? + 3;
                 let mut args = a[..end].to_vec();
@@ -180,14 +240,32 @@ pub(super) fn singleton(words: &[u32]) -> Result<Cow<'_, [u32]>, String> {
                 });
                 emit(raw, CopyObject, &[*ty, *id, constant]);
             }
-            (Some(GroupNonUniformElect), &[ty, id, _]) => {
+            (Some(GroupNonUniformElect | GroupNonUniformAllEqual), [ty, id, _, ..]) => {
+                let (ty, id) = (*ty, *id);
                 let c = *constants.entry((ty, 1)).or_insert_with(|| {
                     let c = fresh(); emit(&mut declarations, ConstantTrue, &[ty, c]); c
                 });
                 emit(raw, CopyObject, &[ty, id, c]);
             }
-            (Some(GroupNonUniformBroadcast | GroupNonUniformBroadcastFirst), [ty, id, _, value, ..]) =>
+            (Some(GroupNonUniformAll | GroupNonUniformAny | GroupNonUniformShuffle | GroupNonUniformShuffleUp |
+                GroupNonUniformShuffleDown | GroupNonUniformShuffleXor | GroupNonUniformBroadcast |
+                GroupNonUniformBroadcastFirst | GroupNonUniformRotateKHR), [ty, id, _, value, ..]) =>
                 emit(raw, CopyObject, &[*ty, *id, *value]),
+            (Some(op), [ty, id, _, group, value, ..]) if arithmetic(op) => {
+                let source = match GroupOperation::from_u32(*group) {
+                    Some(GroupOperation::Reduce | GroupOperation::InclusiveScan | GroupOperation::ClusteredReduce) => *value,
+                    Some(GroupOperation::ExclusiveScan) => {
+                        let entry = identities.entry((*ty, op as u32));
+                        match entry {
+                            std::collections::btree_map::Entry::Occupied(found) => *found.get(),
+                            std::collections::btree_map::Entry::Vacant(slot) =>
+                                *slot.insert(exclusive_identity(op, *ty, &types, &mut declarations, &mut fresh)?),
+                        }
+                    }
+                    _ => return Err("unsupported subgroup arithmetic operation".into()),
+                };
+                emit(raw, CopyObject, &[*ty, *id, source]);
+            }
             (Some(GroupNonUniformBallot), &[ty, id, _, predicate]) => {
                 let scalar = *vector_types.get(&ty).ok_or("ballot mask must have four components")?;
                 let mut literal = |value| *constants.entry((scalar, value)).or_insert_with(|| {

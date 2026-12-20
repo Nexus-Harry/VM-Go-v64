@@ -1,6 +1,6 @@
 // Single-queue host image copy through the Mesa Vulkan entry points.
 
-static int host_copy_image(Image *out)
+static int host_copy_image(Image *out, VkImage *alias)
 {
     VkImageCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
@@ -8,13 +8,11 @@ static int host_copy_image(Image *out)
         .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
         .usage = VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
     };
-    CHECK(vkCreateImage(device, &info, 0, &out->image));
-    VkMemoryRequirements req;
-    vkGetImageMemoryRequirements(device, out->image, &req);
-    VkMemoryAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size,
-        .memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) };
-    CHECK(vkAllocateMemory(device, &alloc, 0, &out->memory));
-    CHECK(vkBindImageMemory(device, out->image, out->memory, 0));
+    if(alias) info.flags = VK_IMAGE_CREATE_ALIAS_BIT;
+    VkImage images[2];
+    if(create_aliased_images(&info, images, alias ? 2 : 1, &out->memory)) return 1;
+    out->image = images[0];
+    if(alias) *alias = images[1];
     return 0;
 }
 
@@ -35,11 +33,12 @@ static void host_copy_barrier(VkCommandBuffer cb, VkImage image, VkAccessFlags s
 static int host_image_copy(void)
 {
     if(setup()) return 1;
-    PFN_vkTransitionImageLayoutEXT transition = (PFN_vkTransitionImageLayoutEXT)vkGetDeviceProcAddr(device, "vkTransitionImageLayoutEXT");
-    PFN_vkCopyMemoryToImageEXT upload = (PFN_vkCopyMemoryToImageEXT)vkGetDeviceProcAddr(device, "vkCopyMemoryToImageEXT");
-    PFN_vkCopyImageToImageEXT copy = (PFN_vkCopyImageToImageEXT)vkGetDeviceProcAddr(device, "vkCopyImageToImageEXT");
-    PFN_vkCopyImageToMemoryEXT download = (PFN_vkCopyImageToMemoryEXT)vkGetDeviceProcAddr(device, "vkCopyImageToMemoryEXT");
-    PFN_vkGetImageSubresourceLayout2EXT query_layout = (PFN_vkGetImageSubresourceLayout2EXT)vkGetDeviceProcAddr(device, "vkGetImageSubresourceLayout2EXT");
+    const int core = requested_api >= VK_API_VERSION_1_4;
+    PFN_vkTransitionImageLayoutEXT transition = (PFN_vkTransitionImageLayoutEXT)vkGetDeviceProcAddr(device, core ? "vkTransitionImageLayout" : "vkTransitionImageLayoutEXT");
+    PFN_vkCopyMemoryToImageEXT upload = (PFN_vkCopyMemoryToImageEXT)vkGetDeviceProcAddr(device, core ? "vkCopyMemoryToImage" : "vkCopyMemoryToImageEXT");
+    PFN_vkCopyImageToImageEXT copy = (PFN_vkCopyImageToImageEXT)vkGetDeviceProcAddr(device, core ? "vkCopyImageToImage" : "vkCopyImageToImageEXT");
+    PFN_vkCopyImageToMemoryEXT download = (PFN_vkCopyImageToMemoryEXT)vkGetDeviceProcAddr(device, core ? "vkCopyImageToMemory" : "vkCopyImageToMemoryEXT");
+    PFN_vkGetImageSubresourceLayout2EXT query_layout = (PFN_vkGetImageSubresourceLayout2EXT)vkGetDeviceProcAddr(device, core ? "vkGetImageSubresourceLayout2" : "vkGetImageSubresourceLayout2EXT");
     if(!transition || !upload || !copy || !download || !query_layout) { printf("HOSTCOPY missing entry point\n"); return 1; }
 
     VkPhysicalDeviceHostImageCopyPropertiesEXT layouts = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_PROPERTIES_EXT };
@@ -61,7 +60,8 @@ static int host_image_copy(void)
     { printf("HOSTCOPY missing GENERAL or RGBA8 transfer support\n"); return 1; }
 
     Image src = {0}, dst = {0};
-    if(host_copy_image(&src) || host_copy_image(&dst)) return 1;
+    VkImage src_alias;
+    if(host_copy_image(&src, &src_alias) || host_copy_image(&dst, 0)) return 1;
     const VkImageSubresourceRange mip = { VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, 3 };
     const VkImageSubresourceLayers region = { VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 2 };
     const VkOffset3D src_offset = { 1, 1, 0 }, dst_offset = { 0, 0, 0 };
@@ -69,8 +69,9 @@ static int host_image_copy(void)
     const VkHostImageLayoutTransitionInfoEXT transitions[] = {
         { VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO_EXT, 0, src.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, mip },
         { VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO_EXT, 0, dst.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, mip },
+        { VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO_EXT, 0, src_alias, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, mip },
     };
-    CHECK(transition(device, 2, transitions));
+    CHECK(transition(device, 3, transitions));
     const VkClearColorValue zero = { .uint32 = { 0 } };
     VkCommandBuffer cb = begin();
     vkCmdClearColorImage(cb, src.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &mip);
@@ -103,8 +104,8 @@ static int host_image_copy(void)
         .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, 3 }, .imageExtent = { 4, 4, 1 },
     };
     cb = begin();
-    host_copy_barrier(cb, src.image, VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-    vkCmdCopyImageToBuffer(cb, src.image, VK_IMAGE_LAYOUT_GENERAL, staging.buffer, 1, &whole_mip);
+    host_copy_barrier(cb, src_alias, VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    vkCmdCopyImageToBuffer(cb, src_alias, VK_IMAGE_LAYOUT_GENERAL, staging.buffer, 1, &whole_mip);
     CHECK(run(cb));
     if(memcmp(staging.map, expected_mip, sizeof expected_mip)) { printf("HOSTCOPY uploaded full mip mismatch\n"); return 1; }
 
@@ -113,7 +114,7 @@ static int host_image_copy(void)
         .srcOffset = src_offset, .dstOffset = dst_offset, .extent = extent,
     };
     const VkCopyImageToImageInfoEXT image_copy_info = {
-        .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_IMAGE_INFO_EXT, .srcImage = src.image, .dstImage = dst.image,
+        .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_IMAGE_INFO_EXT, .srcImage = src_alias, .dstImage = dst.image,
         .srcImageLayout = VK_IMAGE_LAYOUT_GENERAL, .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL, .regionCount = 1, .pRegions = &image_copy_region,
     };
     CHECK(copy(device, &image_copy_info));
@@ -188,17 +189,32 @@ static int host_image_copy(void)
     CHECK(upload(device, &raw_upload));
     free(raw);
     download_info.flags = 0;
-    download_info.srcImage = src.image;
+    download_info.srcImage = src_alias;
     download_region.pHostPointer = tight;
     download_region.imageOffset = gpu_region.imageOffset;
     download_region.imageExtent = extent;
     CHECK(download(device, &download_info));
     if(memcmp(tight, generated, sizeof tight)) { printf("HOSTCOPY raw copy texels mismatch\n"); return 1; }
 
+    VkImageCopy2 alias_region = image_copy_region;
+    alias_region.srcSubresource = alias_region.dstSubresource = gpu_region.imageSubresource;
+    alias_region.srcOffset = gpu_region.imageOffset;
+    alias_region.extent = (VkExtent3D){ 1, 1, 1 };
+    VkCopyImageToImageInfoEXT alias_info = image_copy_info;
+    alias_info.dstImage = src.image;
+    alias_info.pRegions = &alias_region;
+    CHECK(copy(device, &alias_info));
+    download_region.imageOffset = dst_offset;
+    download_region.imageExtent = alias_region.extent;
+    CHECK(download(device, &download_info));
+    if(memcmp(tight, generated, 4)) { printf("HOSTCOPY alias copy texel mismatch\n"); return 1; }
+    printf("HOSTCOPY ALIAS PASS handles=2 bytes=4\n");
+
     printf("HOSTCOPY PASS mip=1 layers=1,2 full-mip=192 upload=108 pitched-download=120 tight-download=16 raw=%llu padding=%u/88\n",
         (unsigned long long)memcpy_size.size, preserved);
     buffer_free(&staging);
     image_free(&dst);
+    vkDestroyImage(device, src_alias, 0);
     image_free(&src);
     vkDestroyCommandPool(device, pool, 0);
     vkDestroyDevice(device, 0);

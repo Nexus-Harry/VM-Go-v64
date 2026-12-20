@@ -97,6 +97,18 @@ pub(super) fn runtime_tails<'a>(words: &'a [u32], lengths: &mut BTreeMap<u32, u3
     let constants: BTreeMap<_, _> = instructions.iter().filter_map(|&(op, a, _)| {
         match (op, a) { (Some(Constant), &[_, id, value]) => Some((id, value)), _ => None }
     }).collect();
+    let strides: BTreeMap<_, _> = instructions.iter().filter_map(|&(op, a, _)| match (op, a) {
+        (Some(Decorate), &[id, kind, stride]) if kind == Decoration::ArrayStride as u32 => Some((id, stride)),
+        _ => None,
+    }).collect();
+    let int32: BTreeSet<_> = types.iter().filter_map(|(&id, &(op, args))|
+        (op == TypeInt && matches!(args, [32, _])).then_some(id)).collect();
+    let index_types: BTreeMap<_, _> = instructions.iter().filter_map(|&(op, args, _)| {
+        let op = op? as u32;
+        let [ty, id, ..] = args else { return None; };
+        (matches!(op, 1 | 41..=52 | 54..) && int32.contains(ty)).then_some((*id, *ty))
+    }).collect();
+    let mut packed = BTreeMap::new();
     for &(op, a, _) in &instructions {
         let (Some(TypeArray), &[array, element, length_id]) = (op, a) else { continue; };
         let Some(&length) = constants.get(&length_id) else { continue; };
@@ -104,12 +116,42 @@ pub(super) fn runtime_tails<'a>(words: &'a [u32], lengths: &mut BTreeMap<u32, u3
             Some((TypeVector, &[component, count @ (2 | 4)])) => (component, count),
             _ => (element, 1),
         };
-        if !matches!(types.get(&component), Some((TypeInt, &[32, _])) | Some((TypeFloat, &[32]))) { continue; }
-        let has_packed_stride = instructions.iter().any(|&(op, a, _)| {
-            matches!((op, a), (Some(Decorate), &[id, kind, stride])
-                if id == array && kind == Decoration::ArrayStride as u32 && stride == count * 4)
-        });
-        if !has_packed_stride { continue; }
+        let scalar = |ty| matches!(types.get(&ty), Some((TypeInt, &[32, _])) | Some((TypeFloat, &[32])));
+        let mut vector = None;
+        let mut matrix_stride = None;
+        let shape = if scalar(component) && strides.get(&array) == Some(&(count * 4)) {
+            None
+        } else {
+            let mut dims = Vec::new();
+            let mut ty = array;
+            while dims.len() < 8 {
+                match types.get(&ty) {
+                    Some((TypeArray, &[child, extent])) => {
+                        let (Some(&extent), Some(&stride)) = (constants.get(&extent), strides.get(&ty)) else { break; };
+                        if extent == 0 || stride % 4 != 0 { break; }
+                        dims.push((extent, stride / 4));
+                        ty = child;
+                    },
+                    Some((TypeMatrix, &[column, columns])) => {
+                        let Some((TypeVector, &[_, rows @ (2 | 4)])) = types.get(&column) else { break; };
+                        matrix_stride = Some(rows * 4);
+                        dims.push((columns, rows));
+                        ty = column;
+                    },
+                    Some((TypeVector, &[child, extent])) => {
+                        if matches!(extent, 2 | 4) { vector = Some((ty, extent)); }
+                        dims.push((extent, 1));
+                        ty = child;
+                    },
+                    _ => break,
+                }
+            }
+            if !scalar(ty) || dims.len() < 2 || dims.last().is_none_or(|&(_, stride)| stride != 1) ||
+                dims.windows(2).any(|d| d[1].0.checked_mul(d[1].1) != Some(d[0].1)) { continue; }
+            let Some(total) = dims[0].0.checked_mul(dims[0].1) else { continue; };
+            Some((ty, dims, total))
+        };
+        let mut access_depth = None;
         let mut used = false;
         let supported = instructions.iter().all(|&(op, a, raw)| {
             if !super::blockarrays::names(raw, array) { return true; }
@@ -118,6 +160,18 @@ pub(super) fn runtime_tails<'a>(words: &'a [u32], lengths: &mut BTreeMap<u32, u3
             let Some(&storage) = blocks.get(structure) else { return false; };
             let Some((&last, prefix)) = members.split_last() else { return false; };
             if last != array || prefix.contains(&array) { return false; }
+            // Only densely packed column-major matrices have this linear
+            // address calculation. Check the layout on every block member.
+            if let Some(stride) = matrix_stride {
+                let mut matched = false;
+                for &(op, args, _) in &instructions {
+                    let (Some(MemberDecorate), [id, member, kind, rest @ ..]) = (op, args) else { continue; };
+                    if id != structure || *member as usize != prefix.len() { continue; }
+                    if *kind == Decoration::RowMajor as u32 { return false; }
+                    if *kind == Decoration::MatrixStride as u32 { matched = rest == [stride]; }
+                }
+                if !matched { return false; }
+            }
             used = true;
             instructions.iter().all(|&(op, a, raw)| {
                 if !super::blockarrays::names(raw, *structure) || op == Some(TypeStruct) && a[0] == *structure { return true; }
@@ -133,7 +187,16 @@ pub(super) fn runtime_tails<'a>(words: &'a [u32], lengths: &mut BTreeMap<u32, u3
                         if *base != variable { return false; }
                         let Some(&index) = constants.get(member) else { return false; };
                         if index != prefix.len() as u32 { return true; }
-                        indexes.len() == 1 && instructions.iter().all(|&(op, a, raw)| {
+                        let shape_matches = if let Some((_, dims, _)) = &shape {
+                            // A nested array may be accessed by whole vectors. Preserve
+                            // the pointer type and measure every stride in those units.
+                            let whole_vector = vector.is_some() && indexes.len() + 1 == dims.len();
+                            let whole_matrix = matrix_stride.is_some() && dims.len() == 3 && indexes.len() == 1;
+                            (whole_vector || whole_matrix || indexes.len() == dims.len()) &&
+                                *access_depth.get_or_insert(indexes.len()) == indexes.len() &&
+                                indexes.iter().all(|id| index_types.contains_key(id))
+                        } else { indexes.len() == 1 };
+                        shape_matches && instructions.iter().all(|&(op, a, raw)| {
                             !super::blockarrays::names(raw, *result) || match (op, a) {
                                 (Some(AccessChain | InBoundsAccessChain), [_, id, ..]) => id == result,
                                 (Some(op), _) => memory_op(op, a).is_some_and(|access| access.pointer == *result),
@@ -144,17 +207,121 @@ pub(super) fn runtime_tails<'a>(words: &'a [u32], lengths: &mut BTreeMap<u32, u3
                 })
             })
         });
-        if used && supported { lengths.insert(array, length); }
-    }
-    if lengths.is_empty() { return Cow::Borrowed(words); }
-    let mut out = words[..5].to_vec();
-    for (op, a, raw) in instructions {
-        if op == Some(TypeArray) && lengths.contains_key(&a[0]) {
-            emit(&mut out, TypeRuntimeArray, &a[..2]);
-        } else {
-            out.extend_from_slice(raw);
+        if used && supported {
+            if let Some((ty, mut dims, total)) = shape {
+                if matrix_stride.is_some() && access_depth == Some(1) {
+                    // Keep MatrixStride and the original element type for
+                    // whole-matrix loads and stores.
+                    lengths.insert(array, length);
+                    continue;
+                }
+                let (element, lanes) = if access_depth == Some(dims.len() - 1) {
+                    dims.pop();
+                    let (element, lanes) = vector.unwrap();
+                    for (_, stride) in &mut dims { *stride /= lanes; }
+                    (element, lanes)
+                } else { (ty, 1) };
+                lengths.insert(array, total / lanes);
+                packed.insert(array, (element, dims, lanes * 4));
+            } else {
+                lengths.insert(array, length);
+            }
         }
     }
+    if lengths.is_empty() { return Cow::Borrowed(words); }
+    if packed.is_empty() {
+        let mut out = words[..5].to_vec();
+        for (op, a, raw) in instructions {
+            if op == Some(TypeArray) && lengths.contains_key(&a[0]) {
+                emit(&mut out, TypeRuntimeArray, &a[..2]);
+            } else {
+                out.extend_from_slice(raw);
+            }
+        }
+        return Cow::Owned(out);
+    }
+    let mut targets = BTreeMap::new();
+    for &(op, a, _) in &instructions {
+        let (Some(Variable), &[pointer, id, _]) = (op, a) else { continue; };
+        if let Some((TypePointer, &[_, structure])) = types.get(&pointer) {
+            if let Some((TypeStruct, members)) = types.get(&structure) {
+                targets.insert(id, *members);
+            }
+        }
+    }
+    let mut bound = words[3];
+    let mut fresh = || { let id = bound; bound += 1; id };
+    let uint_type = types.iter().find_map(|(&id, &(op, a))| (op == TypeInt && a == [32, 0]).then_some(id));
+    let uint = uint_type.unwrap_or_else(&mut fresh);
+    let boolean_type = types.iter().find_map(|(&id, &(op, _))| (op == TypeBool).then_some(id));
+    let boolean = boolean_type.unwrap_or_else(&mut fresh);
+    let mut declarations = Vec::new();
+    if uint_type.is_none() { emit(&mut declarations, TypeInt, &[uint, 32, 0]); }
+    if boolean_type.is_none() { emit(&mut declarations, TypeBool, &[boolean]); }
+    let mut uint_constants: BTreeMap<_, _> = instructions.iter().filter_map(|&(op, a, _)| match (op, a) {
+        (Some(Constant), &[ty, id, value]) if ty == uint => Some((value, id)),
+        _ => None,
+    }).collect();
+    let mut constant = |value, fresh: &mut dyn FnMut() -> u32| *uint_constants.entry(value).or_insert_with(|| {
+        let id = fresh();
+        emit(&mut declarations, Constant, &[uint, id, value]);
+        id
+    });
+    let mut out = words[..5].to_vec();
+    let mut globals_end = None;
+    for (op, a, raw) in instructions {
+        if let (Some(MemberDecorate), [id, member, kind, ..]) = (op, a) {
+            if matches!(Decoration::from_u32(*kind), Some(Decoration::MatrixStride | Decoration::ColMajor)) &&
+                matches!(types.get(id), Some((TypeStruct, members)) if members.get(*member as usize).is_some_and(|ty| packed.contains_key(ty))) {
+                continue;
+            }
+        }
+        if op == Some(Function) && globals_end.is_none() { globals_end = Some(out.len()); }
+        if let (Some(Decorate), &[array, kind, _]) = (op, a) {
+            if kind == Decoration::ArrayStride as u32 && packed.contains_key(&array) {
+                emit(&mut out, Decorate, &[array, kind, packed[&array].2]);
+                continue;
+            }
+        }
+        if op == Some(TypeArray) && lengths.contains_key(&a[0]) {
+            let element = packed.get(&a[0]).map_or(a[1], |shape| shape.0);
+            emit(&mut out, TypeRuntimeArray, &[a[0], element]);
+        } else {
+            let shape = match (op, a) {
+                (Some(AccessChain | InBoundsAccessChain), [_, _, base, member, ..]) => targets.get(base)
+                    .and_then(|members| members.get(*constants.get(member)? as usize)).and_then(|id| packed.get(id)),
+                _ => None,
+            };
+            let Some((_, dims, _)) = shape else { out.extend_from_slice(raw); continue; };
+            let mut offset = constant(0, &mut fresh);
+            let mut valid = None;
+            for (&index, &(extent, stride)) in a[4..].iter().zip(dims) {
+                let value = if index_types[&index] == uint { index } else {
+                    let value = fresh();
+                    emit(&mut out, Bitcast, &[uint, value, index]);
+                    value
+                };
+                let in_bounds = fresh();
+                emit(&mut out, ULessThan, &[boolean, in_bounds, value, constant(extent, &mut fresh)]);
+                valid = Some(if let Some(previous) = valid {
+                    let both = fresh();
+                    emit(&mut out, LogicalAnd, &[boolean, both, previous, in_bounds]);
+                    both
+                } else { in_bounds });
+                let scaled = fresh();
+                emit(&mut out, IMul, &[uint, scaled, value, constant(stride, &mut fresh)]);
+                let next = fresh();
+                emit(&mut out, IAdd, &[uint, next, offset, scaled]);
+                offset = next;
+            }
+            let index = fresh();
+            emit(&mut out, Select, &[uint, index, valid.unwrap(), offset, constant(u32::MAX, &mut fresh)]);
+            emit(&mut out, AccessChain, &[a[0], a[1], a[2], a[3], index]);
+        }
+    }
+    let globals_end = globals_end.expect("storage array accesses require a function");
+    out.splice(globals_end..globals_end, declarations);
+    out[3] = bound;
     Cow::Owned(out)
 }
 
@@ -209,6 +376,7 @@ pub(super) fn lower<'a>(words: &'a [u32], fixed_lengths: &BTreeMap<u32, u32>, fi
     }
     if blocks.is_empty() || void == 0 { return original(); }
     let element_ok = |mut id: u32| {
+        if let Some((TypeMatrix, &[t, _])) = types.get(&id) { id = t; }
         if let Some((TypeVector, &[t, _])) = types.get(&id) { id = t; }
         matches!(types.get(&id), Some((TypeInt, &[32, _])) | Some((TypeFloat, &[32])))
     };

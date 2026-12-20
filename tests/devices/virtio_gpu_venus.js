@@ -23,12 +23,19 @@ const { GUEST, VenusReader, VenusWriter } = await import("./venus_guest_protocol
 
 // A renderer that keeps VX memory as bytes and runs its copies, fills,
 // updates and reads; it answers at once (images and draws are not its)
-const VX = (await import("../../src/graphics_adapters/renderer_protocol.js")).VX;
+const { VX, READBACK_MAX_BYTES } = await import("../../src/graphics_adapters/renderer_protocol.js");
+const timestamp_sample = 0x0123456789abcdefn;
 let to_device = null;
-const vx_memory = new Map(), vx_log = [];
+const vx_texels = new Map(); // Snapshot fixture, one color subresource per backing texture
+const vx_memory = new Map(), vx_log = [], vx_push_writes = [], vx_group_writes = [];
 /** while held, batches wait for flush_renderer() (the GPU is slow) */
 let held = null;
 const flush_renderer = () => { const messages = held; held = null; for(const m of messages) renderer.post(m); };
+let renderer_replies = null;
+const reply_to_device = message => {
+    if(renderer_replies) renderer_replies.push(message);
+    else to_device(message);
+};
 const renderer = {
     "post": message => {
         if(message["type"] !== "submit") return;
@@ -42,23 +49,36 @@ const renderer = {
                 const bytes = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
                 at += 2 + n;
                 vx_log.push(op);
+                if(op === VX.SET_BIND_GROUP) vx_group_writes.push(Array.from(b));
+                if(op === VX.SET_STAGE_PUSH_CONSTANTS) vx_push_writes.push(Array.from(b));
                 if(op === VX.MEMORY_CREATE) vx_memory.set(b[0], new Uint8Array(b[1]));
                 else if(op === VX.DESTROY) vx_memory.delete(b[0]);
                 else if(op === VX.MEMORY_WRITE) vx_memory.get(b[0]).set(bytes.subarray(16, 16 + b[3]), b[1]);
                 else if(op === VX.COPY_BUFFER) vx_memory.get(b[3]).set(vx_memory.get(b[0]).slice(b[1], b[1] + b[6]), b[4]);
                 else if(op === VX.FILL_BUFFER) new DataView(vx_memory.get(b[0]).buffer).setUint32(b[1], b[5], true);
-                else if(op === VX.MEMORY_READ)
+                else if(op === VX.WRITE_TIMESTAMP)
                 {
-                    const data = vx_memory.get(b[0]).slice(b[1], b[1] + b[3]);
+                    const output = new DataView(vx_memory.get(b[0]).buffer);
+                    for(let i = 0; i < b[2]; i++) output.setBigUint64((b[1] + i) * 8, timestamp_sample + BigInt(b[1] + i), true);
+                }
+                else if(op === VX.TEXTURE_WRITE)
+                {
+                    assert.deepEqual(Array.from(b.slice(1, 4)), [1, 0, 0]);
+                    vx_texels.set(b[0], bytes.slice(20, 20 + b[4]));
+                }
+                else if(op === VX.MEMORY_READ || op === VX.TEXTURE_READ)
+                {
+                    const data = op === VX.TEXTURE_READ ? vx_texels.get(b[0]) : vx_memory.get(b[0]).slice(b[1], b[1] + b[3]);
+                    assert.ok(data, "missing fixture for texture readback");
                     const answer = new Uint8Array(16 + data.length);
                     const v = new DataView(answer.buffer);
                     v.setUint32(0, b[4], true); v.setUint32(4, data.length, true); v.setUint32(12, 1, true);
                     answer.set(data, 16);
-                    to_device({ "type": "write", "offset": 16 * 1024, "bytes": answer });
+                    reply_to_device({ "type": "write", "offset": 16 * 1024, "bytes": answer });
                 }
             }
         }
-        to_device({ "type": "done", "seq": message["seq"] });
+        reply_to_device({ "type": "done", "seq": message["seq"] });
     },
     "listen": handler => { to_device = handler; },
 };
@@ -95,6 +115,14 @@ const pci_read8 = reg => pci_read(reg & ~3) >>> 8 * (reg & 3) & 0xFF;
 
 // BAR4: 128 MiB at level venus
 const HOSTMEM = 128 << 20;
+{
+    const state = gpu.get_state();
+    assert.equal(gpu.hostmem_size, HOSTMEM);
+    assert.equal(state.length, 18, "default Venus keeps its original snapshot layout");
+    assert.equal(gpu.venus.vk.host_visible_size, 112 << 20);
+    state[18] = 256 << 20;
+    assert.throws(() => gpu.set_state(state), /incompatible Venus host visible memory size/);
+}
 const hostmem = (pci_read(0x20) & ~0xF) >>> 0;
 assert.ok(hostmem && hostmem % HOSTMEM === 0, "BAR4 placed: " + hostmem.toString(16));
 
@@ -215,6 +243,14 @@ const encode = (...commands) => {
     for(const [name, a] of commands) GUEST[name][0](w, a);
     return w.result();
 };
+{
+    const { COMMANDS } = await import("../../src/graphics_adapters/virtio_gpu/venus_protocol.js");
+    const request = dataSize => encode(["vkCopyImageToMemoryMESA", { device: 1, dataSize, pData: true }]);
+    const capacity = size => COMMANDS[297][1](new VenusReader(request(size), 8)).pDataLength;
+    assert.equal(capacity(64 << 20), 64 << 20);
+    assert.throws(() => capacity((128 << 20) + 1), /array of/);
+    assert.throws(() => new VenusReader(request(64 << 20), 32).size(), /array of/, "ordinary counts stay bounded");
+}
 /** SUBMIT_3D of Venus commands */
 const submit_3d = (bytes, wait) => {
     const words = new Uint32Array(Math.ceil(bytes.length / 4));
@@ -479,6 +515,70 @@ console.log("PASS: the instance and physical device queries");
 }
 console.log("PASS: per-device opt-in for VK_KHR_vulkan_memory_model");
 
+{
+    const vk = gpu.venus.vk;
+    const feature = () => call("vkGetPhysicalDeviceFeatures", { physicalDevice: PHYSICAL_DEVICE })
+        .pFeatures.vertexPipelineStoresAndAtomics;
+    const ordinary = vk.get_state();
+    assert.equal(feature(), 0);
+    vk.experimental_stage_ordering = true;
+    assert.equal(feature(), 1);
+    const ordered = vk.get_state();
+    assert.throws(() => vk.set_state(ordinary, []), /same experimental device profile/);
+    vk.experimental_stage_ordering = false;
+    assert.throws(() => vk.set_state(ordered, []), /same experimental device profile/);
+}
+console.log("PASS: isolated stage ordering feature and snapshot profile");
+
+// Both promoted and extension feature queries describe the same shader path.
+{
+    const vk = gpu.venus.vk;
+    const core = () => call("vkGetPhysicalDeviceFeatures", { physicalDevice: PHYSICAL_DEVICE }).pFeatures;
+    const chain = sType => call("vkGetPhysicalDeviceFeatures2", { physicalDevice: PHYSICAL_DEVICE,
+        pFeatures: { sType: 1000059000, pNext: { sType } } }).pFeatures.pNext;
+    for(const [option, legacy, promoted] of [
+        ["buffer_array_indexing", ["shaderUniformBufferArrayDynamicIndexing", "shaderStorageBufferArrayDynamicIndexing"], []],
+        ["image_array_indexing", ["shaderSampledImageArrayDynamicIndexing", "shaderStorageImageArrayDynamicIndexing"],
+            [[1000161001, "shaderUniformTexelBufferArrayDynamicIndexing"], [1000161001, "shaderStorageTexelBufferArrayDynamicIndexing"]]],
+        ["scalar_layout", [], [[1000221000, "scalarBlockLayout"]]],
+        ["narrow_integers", ["shaderInt16"], [[1000082000, "shaderInt8"], [1000177000, "storageBuffer8BitAccess"]]],
+    ])
+    {
+        const before = vk.get_state();
+        for(const enabled of [0, 1])
+        {
+            vk["experimental_" + option] = !!enabled;
+            for(const field of legacy) assert.equal(core()[field], enabled);
+            for(const [extension, field] of promoted)
+                for(const type of [51, extension]) assert.equal(chain(type)[field], enabled);
+        }
+        const state = vk.get_state();
+        assert.throws(() => vk.set_state(before, []), /same experimental device profile/);
+        vk["experimental_" + option] = false;
+        assert.throws(() => vk.set_state(state, []), /same experimental device profile/);
+    }
+    assert.throws(() => vk.enable_p3_candidate({ features: [], limits: {} }, true), /requires timestamp-query/);
+    assert.throws(() => vk.enable_p3_candidate({ features: ["timestamp-query", "shader-f16", "texture-formats-tier2",
+        "indirect-first-instance", "depth-clip-control"], limits: {} }, true), /requires rg11b10ufloat-renderable/);
+    assert.throws(() => vk.enable_p3_candidate({ features: ["timestamp-query", "shader-f16", "texture-formats-tier2",
+        "indirect-first-instance", "depth-clip-control", "rg11b10ufloat-renderable"], limits: { maxTextureArrayLayers: 256 } }, true), /requires maxTextureArrayLayers/);
+    const original = vk.get_state();
+    const packed_float = () => call("vkGetPhysicalDeviceImageFormatProperties2", { physicalDevice: PHYSICAL_DEVICE,
+        pImageFormatInfo: { sType: 1000059004, format: 122, type: 1, tiling: 0, usage: 0x14, flags: 0 },
+        pImageFormatProperties: { sType: 1000059003 } });
+    assert.equal(packed_float().ret, -11);
+    vk.experimental_core14 = true;
+    assert.equal(packed_float().pImageFormatProperties.imageFormatProperties.sampleCounts, 5);
+    const props = type => call("vkGetPhysicalDeviceProperties2", { physicalDevice: PHYSICAL_DEVICE,
+        pProperties: { sType: 1000059001, pNext: { sType: type } } }).pProperties.pNext;
+    const core11 = props(50), subgroup = props(1000094000);
+    assert.equal(core11.subgroupSupportedStages, 48);
+    assert.equal(subgroup.supportedStages, core11.subgroupSupportedStages);
+    assert.equal(subgroup.supportedOperations, core11.subgroupSupportedOperations);
+    assert.equal(subgroup.supportedOperations & 0x36, 0x36);
+    assert.throws(() => vk.set_state(original, []), /same experimental device profile/);
+    vk.experimental_core14 = false;
+}
 // P1 address-space and descriptor opt-ins must leave the default device intact.
 {
     const query = () => call("vkGetPhysicalDeviceProperties2", { physicalDevice: PHYSICAL_DEVICE,
@@ -488,6 +588,17 @@ console.log("PASS: per-device opt-in for VK_KHR_vulkan_memory_model");
     assert.deepEqual(tuple(query()), [4, 14, 8, 128]);
     gpu.venus.vk.experimental_descriptors = true;
     assert.deepEqual(tuple(query()), [7, 15, 8, 256]);
+    const counts = limits => [limits.maxPerStageResources, limits.maxDescriptorSetUniformBuffers,
+        limits.maxDescriptorSetStorageBuffers, limits.maxDescriptorSetStorageImages];
+    const before_counts = gpu.venus.vk.get_state();
+    assert.deepEqual(counts(query()), [128, 72, 24, 24]);
+    gpu.venus.vk.experimental_descriptor_counts = true;
+    assert.deepEqual(counts(query()), [200, 90, 96, 144]);
+    const expanded_counts = gpu.venus.vk.get_state();
+    assert.equal(expanded_counts[8], 1);
+    assert.throws(() => gpu.venus.vk.set_state(before_counts, []), /same experimental device profile/);
+    gpu.venus.vk.experimental_descriptor_counts = false;
+    assert.throws(() => gpu.venus.vk.set_state(expanded_counts, []), /same experimental device profile/);
     gpu.venus.vk.experimental_descriptors = false;
     assert.deepEqual(tuple(query()), [4, 14, 8, 128]);
     const default_state = gpu.venus.vk.get_state();
@@ -681,6 +792,87 @@ console.log("PASS: scoped multi-viewport negotiation and snapshot profiles");
 console.log("PASS: scoped and native BC formats, device creation and snapshot profiles");
 
 {
+    const vk = gpu.venus.vk;
+    const formats = [9, 13, 14, 74, 75, 76];
+    const carriers = [10, 16, 17, 20, 21, 64, 68, 70, 71, 77, 78, 81, 82, 83, 91, 92, 122];
+    const query = format => call("vkGetPhysicalDeviceFormatProperties", {
+        physicalDevice: PHYSICAL_DEVICE, format,
+    }).pFormatProperties.optimalTilingFeatures;
+    const storage = (format, usage = 8, type = 1) => call("vkGetPhysicalDeviceImageFormatProperties", {
+        physicalDevice: PHYSICAL_DEVICE, format, type, tiling: 0, usage, flags: 0,
+    }).ret;
+    const original = vk.get_state();
+    const originalFormats = formats.map(query);
+    assert.deepEqual(formats.map(format => storage(format)), formats.map(() => -11));
+    for(const format of carriers) assert.equal(storage(format), -11);
+    vk.experimental_native_storage_images = true;
+    assert.deepEqual([98, 99].map(format => query(format) & 4), [0, 0]);
+    vk.experimental_core14 = true;
+    assert.deepEqual([98, 99, 100].map(format => query(format) & 4), [4, 4, 0]);
+    for(const format of [98, 99])
+    {
+        const { pFormatProperties } = call("vkGetPhysicalDeviceFormatProperties2", { physicalDevice: PHYSICAL_DEVICE, format,
+            pFormatProperties: { sType: 1000059002, pNext: { sType: 1000360000 } } });
+        assert.equal(pFormatProperties.pNext.optimalTilingFeatures, query(format));
+        assert.equal(pFormatProperties.pNext.linearTilingFeatures & 4, 0);
+    }
+    vk.experimental_core14 = false;
+    assert.deepEqual(formats.map(query), originalFormats.map(value => value | 2));
+    assert.deepEqual(formats.map(format => storage(format)), formats.map(() => 0));
+    for(const format of carriers) {
+        assert.equal(storage(format), 0);
+        assert.equal(storage(format, 8, 2), 0);
+        assert.equal(storage(format, 8, 0), 0);
+        assert.equal(storage(format, 12), 0);
+        const blit = [10, 17, 122].includes(format) ? 0x400 :
+            [16, 20, 21, 64, 68, 81, 82, 83].includes(format) ? 0xc00 : 0;
+        assert.equal(query(format) & 0xc00, blit);
+    }
+    assert.equal(storage(123), -11);
+    const features = call("vkGetPhysicalDeviceFeatures", { physicalDevice: PHYSICAL_DEVICE }).pFeatures;
+    assert.equal(features.shaderStorageImageExtendedFormats, 1);
+    for(const format of formats.concat(carriers)) assert.equal(query(format) & 2, 2);
+    const native = vk.get_state();
+    assert.throws(() => vk.set_state(original, []), /same experimental device profile/);
+    vk.experimental_native_storage_images = false;
+    assert.throws(() => vk.set_state(native, []), /same experimental device profile/);
+}
+console.log("PASS: native extended storage format queries and snapshot profiles");
+
+{
+    const vk = gpu.venus.vk;
+    const original = vk.get_state();
+    const limits = () => call("vkGetPhysicalDeviceProperties", { physicalDevice: PHYSICAL_DEVICE }).pProperties.limits;
+    const dimensions = limits().maxImageDimension3D;
+    vk.max_image_dimension_3d = 512;
+    assert.equal(limits().maxImageDimension3D, 512);
+    const query = (format, type, tiling) => call("vkGetPhysicalDeviceImageFormatProperties", {
+        physicalDevice: PHYSICAL_DEVICE, format, type, tiling, usage: 3, flags: 0,
+    }).pImageFormatProperties;
+    assert.deepEqual(query(37, 2, 0).maxExtent, { width: 512, height: 512, depth: 512 });
+    assert.equal(query(37, 2, 0).maxMipLevels, 10);
+    assert.throws(() => vk.set_state(original, []), /same experimental device profile/);
+    vk.max_image_dimension_3d = dimensions;
+    vk.experimental_linear_transfer = true;
+    assert.equal(Number(query(37, 1, 1).maxResourceSize), 2 ** 31);
+    const linearFeatures = (format = 41) => call("vkGetPhysicalDeviceFormatProperties", {
+        physicalDevice: PHYSICAL_DEVICE, format,
+    }).pFormatProperties.linearTilingFeatures;
+    assert.equal(linearFeatures(), 0);
+    assert.equal(linearFeatures(95), vk.experimental_core14 ? 0xc000 : 0);
+    assert.equal(linearFeatures(107), 0);
+    vk.experimental_core14 = true;
+    assert.equal(linearFeatures(), 0xc000);
+    assert.deepEqual(query(41, 1, 1), query(37, 1, 1));
+    assert.equal(linearFeatures(95), vk.experimental_core14 ? 0xc000 : 0);
+    assert.equal(linearFeatures(107), 0xc000);
+    assert.deepEqual(query(107, 1, 1), query(37, 1, 1));
+    vk.experimental_core14 = false;
+    vk.experimental_linear_transfer = false;
+}
+console.log("PASS: format limits and renderer geometry profile");
+
+{
     const vk = gpu.venus.vk, device = 0x2117;
     const features = () => call("vkGetPhysicalDeviceFeatures", { physicalDevice: PHYSICAL_DEVICE }).pFeatures;
     const limits = () => call("vkGetPhysicalDeviceProperties2", { physicalDevice: PHYSICAL_DEVICE,
@@ -699,11 +891,32 @@ console.log("PASS: scoped and native BC formats, device creation and snapshot pr
     ring_write(encode(["vkDestroyDevice", { device }]));
     const expanded = vk.get_state();
     assert.equal(expanded[7], (original[7] || 0) | 64);
+    vk.experimental_wide_points = true;
+    assert.deepEqual([...limits().pointSizeRange], [1, 256]);
+    assert.equal(limits().pointSizeGranularity, 1 / 8);
+    assert.throws(() => vk.set_state(expanded, []), /same experimental device profile/);
+    vk.experimental_wide_points = false;
     assert.throws(() => vk.set_state(original, []), /same experimental device profile/);
     vk.experimental_large_points = false;
     assert.throws(() => vk.set_state(expanded, []), /same experimental device profile/);
 }
 console.log("PASS: scoped large point limit, negotiation and snapshot profiles");
+
+{
+    const vk = gpu.venus.vk;
+    const operations = () => call("vkGetPhysicalDeviceProperties2", { physicalDevice: PHYSICAL_DEVICE,
+        pProperties: { sType: 1000059001, pNext: { sType: 1000094000 } } }).pProperties.pNext.supportedOperations;
+    const original = vk.get_state();
+    assert.equal(operations() & 0x40, 0);
+    vk.experimental_subgroup_clustered = true;
+    assert.equal(operations() & 0x40, 0x40);
+    const clustered = vk.get_state();
+    assert.equal(clustered[7], ((original[7] || 0) | 0x80000000) >>> 0);
+    assert.throws(() => vk.set_state(original, []), /same experimental device profile/);
+    vk.experimental_subgroup_clustered = false;
+    assert.throws(() => vk.set_state(clustered, []), /same experimental device profile/);
+}
+console.log("PASS: clustered subgroup operations and snapshot profile");
 
 // A command the model does not do yet: an error, the ring goes on
 reply = call("vkGetPhysicalDeviceCalibrateableTimeDomainsKHR", { physicalDevice: PHYSICAL_DEVICE, pTimeDomainCount: 0, pTimeDomains: null });
@@ -791,6 +1004,13 @@ for(const format of [98, 99])
             mipLevels: 1, arrayLayers: 1, samples: 4, tiling: 0, usage: 0x14 } });
     assert.equal(invalid_samples.ret, -11, "R32 integer images reject unsupported multisampling");
 }
+{
+    const info = { sType: 14, imageType: 1, format: 37, extent: { width: 8193, height: 1, depth: 1 },
+        mipLevels: 1, arrayLayers: 1, samples: 1, tiling: 0, usage: 3 };
+    assert.equal(call("vkCreateImage", { device: DEVICE, pImage: 0x20f1, pCreateInfo: info }).ret, -11);
+    const oversized = { ...info, extent: { width: 8192, height: 8192, depth: 1 }, arrayLayers: 9 };
+    assert.equal(call("vkCreateImage", { device: DEVICE, pImage: 0x20f1, pCreateInfo: oversized }).ret, -2);
+}
 ring_write(encode(["vkGetDeviceQueue2", { device: DEVICE, pQueueInfo: { sType: 1000145003, pNext: { sType: 1000384005, ringIdx: 1 },
     queueFamilyIndex: 0, queueIndex: 0 }, pQueue: QUEUE }],
     ["vkCreateBuffer", { device: DEVICE, pCreateInfo: { sType: 12, size: 4096, usage: 3 }, pBuffer: BUF }],
@@ -802,6 +1022,100 @@ ring_write(encode(["vkGetDeviceQueue2", { device: DEVICE, pQueueInfo: { sType: 1
     ["vkBeginCommandBuffer", { commandBuffer: CB, pBeginInfo: { sType: 42 } }],
     ["vkCmdCopyBuffer", { commandBuffer: CB, srcBuffer: BUF, dstBuffer: BUF, regionCount: 1, pRegions: [{ srcOffset: 0, dstOffset: 64, size: 8 }] }],
     ["vkEndCommandBuffer", { commandBuffer: CB }]));
+
+// Identical optimal depth/stencil aliases can carry more than one extension.
+{
+    const memory = 0x7230, images = [0x7231, 0x7232, 0x7233, 0x7234];
+    const objects = gpu.venus.contexts.get(CTX).objects;
+    const info = { sType: 14, flags: 0x408, format: 129, imageType: 1, extent: { width: 4, height: 4, depth: 1 },
+        mipLevels: 1, arrayLayers: 1, samples: 1, tiling: 0, usage: 0x23 };
+    const formats = { sType: 1000147000, viewFormatCount: 1, pViewFormats: [129] };
+    const stencil = { sType: 1000246000, stencilUsage: 0x21 };
+    const chains = [{ ...formats, pNext: stencil }, { ...stencil, pNext: formats },
+        { ...stencil, stencilUsage: 0x22, pNext: formats }, { ...formats, pNext: stencil }];
+    assert.equal(call("vkAllocateMemory", { device: DEVICE, pMemory: memory,
+        pAllocateInfo: { sType: 5, allocationSize: 4096, memoryTypeIndex: 0 } }).ret, 0);
+    for(const [i, image] of images.entries())
+    {
+        assert.equal(call("vkCreateImage", { device: DEVICE, pImage: image, pCreateInfo: { ...info, pNext: chains[i] } }).ret, 0);
+        assert.equal(call("vkBindImageMemory", { device: DEVICE, image, memory, memoryOffset: i === 3 ? 512 : 0 }).ret, 0);
+    }
+    const [first, peer, different, separate] = images.map(id => objects.get(id).rid);
+    assert.equal(first, peer);
+    assert.notEqual(first, different);
+    assert.notEqual(first, separate);
+    ring_write(encode(...images.map(image => ["vkDestroyImage", { device: DEVICE, image }]),
+        ["vkFreeMemory", { device: DEVICE, memory }]));
+}
+console.log("PASS: optimal depth/stencil aliases respect separate stencil usage and memory offsets");
+
+// Changing transfer, sampling and attachment usage preserves the native
+// backing. Storage usage may select a different texture representation.
+{
+    const memory = 0x7240, images = [0x7241, 0x7242, 0x7243, 0x7244];
+    const objects = gpu.venus.contexts.get(CTX).objects;
+    const info = { sType: 14, flags: 0x400, format: 37, imageType: 1, extent: { width: 4, height: 4, depth: 1 },
+        mipLevels: 1, arrayLayers: 1, samples: 1, tiling: 0 };
+    assert.equal(call("vkAllocateMemory", { device: DEVICE, pMemory: memory,
+        pAllocateInfo: { sType: 5, allocationSize: 4096, memoryTypeIndex: 0 } }).ret, 0);
+    for(const [i, image] of images.entries())
+    {
+        const usage = [3, 5, 0x12, 0xb][i];
+        assert.equal(call("vkCreateImage", { device: DEVICE, pImage: image, pCreateInfo: { ...info, usage } }).ret, 0);
+    }
+    assert.equal(call("vkBindImageMemory2", { device: DEVICE, bindInfoCount: images.length,
+        pBindInfos: images.map(image => ({ sType: 1000157001, image, memory, memoryOffset: 0 })) }).ret, 0);
+    const [transfer, sampled, attachment, storage] = images.map(id => objects.get(id).rid);
+    assert.equal(transfer, sampled);
+    assert.equal(transfer, attachment);
+    assert.notEqual(transfer, storage);
+    const shared = Uint8Array.from({ length: 64 }, (_, i) => i * 3);
+    vx_texels.set(transfer, shared);
+    vx_texels.set(storage, new Uint8Array(64).fill(55));
+    const start = vx_log.length;
+    const checkpoint = await emulator.save_state();
+    assert.equal(vx_log.slice(start).filter(op => op === VX.TEXTURE_READ).length, 2);
+    vx_texels.clear();
+    await emulator.restore_state(checkpoint);
+    assert.deepEqual(vx_texels.get(sampled), shared);
+    assert.deepEqual(vx_texels.get(storage), new Uint8Array(64).fill(55));
+    vx_texels.clear();
+    const restored = gpu.venus.contexts.get(CTX).objects;
+    assert.deepEqual(images.map(id => restored.get(id).rid), [transfer, transfer, transfer, storage]);
+    for(const id of images) assert.equal(restored.get(id).memory, restored.get(memory));
+    const late = 0x7245;
+    assert.equal(call("vkCreateImage", { device: DEVICE, pImage: late, pCreateInfo: { ...info, usage: 7 } }).ret, 0);
+    assert.equal(call("vkBindImageMemory", { device: DEVICE, image: late, memory, memoryOffset: 0 }).ret, 0);
+    assert.equal(restored.get(late).rid, transfer, "a new binding joins the restored alias group");
+    images.push(late);
+    ring_write(encode(...images.map(image => ["vkDestroyImage", { device: DEVICE, image }]),
+        ["vkFreeMemory", { device: DEVICE, memory }]));
+}
+console.log("PASS: optimal color aliases share compatible usage across batched bindings");
+
+{
+    const memory = 0x7250, images = [0x7251, 0x7252, 0x7253, 0x7254];
+    const objects = gpu.venus.contexts.get(CTX).objects;
+    assert.equal(call("vkAllocateMemory", { device: DEVICE, pMemory: memory,
+        pAllocateInfo: { sType: 5, allocationSize: 4096, memoryTypeIndex: 0 } }).ret, 0);
+    for(const [i, image] of images.entries())
+    {
+        const formats = [[37, 43], [43, 37], [37], [37, 43]][i];
+        const info = { sType: 14, flags: 0x408, format: 37, imageType: 1, extent: { width: 4, height: 4, depth: 1 },
+            mipLevels: 1, arrayLayers: 1, samples: 1, tiling: 0, usage: [11, 9, 11, 15][i],
+            sharingMode: 1, queueFamilyIndexCount: 2, pQueueFamilyIndices: i === 1 ? [1, 0] : [0, 1],
+            pNext: { sType: 1000147000, viewFormatCount: formats.length, pViewFormats: formats } };
+        assert.equal(call("vkCreateImage", { device: DEVICE, pImage: image, pCreateInfo: info }).ret, 0);
+        assert.equal(call("vkBindImageMemory", { device: DEVICE, image, memory, memoryOffset: 0 }).ret, 0);
+    }
+    const [storage, reordered, restricted, sampled] = images.map(id => objects.get(id).rid);
+    assert.equal(storage, reordered);
+    assert.notEqual(storage, restricted);
+    assert.notEqual(storage, sampled);
+    ring_write(encode(...images.map(image => ["vkDestroyImage", { device: DEVICE, image }]),
+        ["vkFreeMemory", { device: DEVICE, memory }]));
+}
+console.log("PASS: storage aliases preserve the view set and mirror mode independent of list order");
 
 // The memory-requirements commands added in 1.3 accept creation parameters directly.
 {
@@ -889,6 +1203,89 @@ console.log("PASS: a timeline wait the host meets; the GPU's and the guest's wri
 }
 console.log("PASS: submit2 intra-call timeline dependency, exact values, and delayed fence with CopyBuffer2 readback");
 
+// A small Mesa feedback mapping may return before a large result mapping.
+{
+    const memory = 0x3023, buffer = 0x3024, cb = 0x3025, fence = 0x3026;
+    const resource = 23, feedback_at = 0x410000, result = mem_base + 192;
+    const feedback = hostmem + feedback_at;
+    ring_write(encode(["vkCreateBuffer", { device: DEVICE, pCreateInfo: { sType: 12, size: 4096, usage: 3 }, pBuffer: buffer }],
+        ["vkAllocateMemory", { device: DEVICE, pAllocateInfo: { sType: 5, allocationSize: 4096, memoryTypeIndex: 1 }, pMemory: memory }],
+        ["vkBindBufferMemory", { device: DEVICE, buffer, memory, memoryOffset: 0 }],
+        ["vkCreateFence", { device: DEVICE, pCreateInfo: { sType: 8 }, pFence: fence }],
+        ["vkAllocateCommandBuffers", { device: DEVICE, pAllocateInfo: { sType: 40, commandPool: POOL, level: 0, commandBufferCount: 1 },
+            pCommandBuffers: [cb] }],
+        ["vkBeginCommandBuffer", { commandBuffer: cb, pBeginInfo: { sType: 42 } }],
+        ["vkCmdFillBuffer", { commandBuffer: cb, dstBuffer: BUF, dstOffset: 192, size: 4, data: 2 }],
+        ["vkCmdFillBuffer", { commandBuffer: cb, dstBuffer: buffer, dstOffset: 0, size: 4, data: 1 }],
+        ["vkEndCommandBuffer", { commandBuffer: cb }]));
+    assert.equal(command(0x010C, resource, HOST3D, MAPPABLE, 0, memory, 0, 4096, 0), OK);
+    assert.equal(command(0x0208, resource, 0, feedback_at, 0), OK_MAP_INFO);
+
+    const submit = encode(["vkQueueSubmit", { queue: QUEUE, submitCount: 1,
+        pSubmits: [{ sType: 4, commandBufferCount: 1, pCommandBuffers: [cb] }], fence }]);
+    renderer_replies = [];
+    ring_write(submit);
+    const replies = renderer_replies;
+    renderer_replies = null;
+    assert.deepEqual(replies.map(reply => reply.type), ["write", "write", "done"]);
+    const [data_readback, feedback_readback, done] = replies;
+    const fence_status = () => call("vkGetFenceStatus", { device: DEVICE, fence }).ret;
+    to_device(feedback_readback);
+    assert.equal(read32(feedback), 0, "a mapped fence cannot signal before the data");
+    assert.equal(fence_status(), 1);
+    to_device(data_readback);
+    assert.deepEqual([read32(result), read32(feedback), fence_status()], [0, 0, 1]);
+    to_device(done);
+    assert.deepEqual([read32(result), read32(feedback), fence_status()], [2, 1, 0]);
+
+    write32(feedback + 64, 0x12345678);
+    assert.equal(command(0x0209, resource, 0), OK);
+    const remap_at = feedback_at + 4096;
+    assert.equal(command(0x0208, resource, 0, remap_at, 0), OK_MAP_INFO);
+    assert.deepEqual([read32(hostmem + remap_at), read32(hostmem + remap_at + 64)], [1, 0x12345678],
+        "remapping preserves both GPU writes and dirty guest writes");
+
+    assert.equal(call("vkResetFences", { device: DEVICE, fenceCount: 1, pFences: [fence] }).ret, 0);
+    write32(hostmem + remap_at, 0);
+    renderer_replies = [];
+    ring_write(submit);
+    const late_replies = renderer_replies;
+    renderer_replies = null;
+    assert.equal(command(0x0209, resource, 0), OK);
+    late_replies.forEach(to_device);
+    assert.equal(fence_status(), 0);
+    assert.equal(read32(hostmem + remap_at), 0, "readback leaves an unmapped BAR range untouched");
+
+    assert.equal(command(0x0102, resource, 0), OK);
+    ring_write(encode(["vkDestroyFence", { device: DEVICE, fence }],
+        ["vkFreeCommandBuffers", { device: DEVICE, commandPool: POOL, commandBufferCount: 1, pCommandBuffers: [cb] }],
+        ["vkDestroyBuffer", { device: DEVICE, buffer }],
+        ["vkFreeMemory", { device: DEVICE, memory }]));
+}
+console.log("PASS: out-of-order mapped readbacks, fence completion and dirty remapping");
+
+{
+    const vk = gpu.venus.vk, rid = vk.new_rid(), offset = 7;
+    const bytes = new Uint8Array(offset + READBACK_MAX_BYTES + 13);
+    bytes.fill(0xa5, offset, offset + READBACK_MAX_BYTES);
+    bytes.fill(0x52, offset + READBACK_MAX_BYTES);
+    vx_memory.set(rid, bytes);
+    renderer_replies = [];
+    let result;
+    vk.read({ rid }, offset, bytes.length - offset, data => { result = data; });
+    vk.send();
+    const [first, last, done] = renderer_replies;
+    assert.equal(renderer_replies.length, 3);
+    renderer_replies = null;
+    to_device(last);
+    assert.equal(result, undefined);
+    to_device(first);
+    to_device(done);
+    assert.deepEqual(result, bytes.subarray(offset));
+    vx_memory.delete(rid);
+}
+console.log("PASS: out-of-order Venus readback spanning the response arena");
+
 // A blob of whole guest pages: a 16 KiB-page kernel rounds a memory of 20000
 // bytes to 32768 (accepted); a blob past the largest page's rounding is not
 const MEM16 = 0x3009, MEM16_RES = 21, MEM_BIG = 0x300A, MEM_BIG_RES = 22;
@@ -966,6 +1363,123 @@ ring_write(encode(["vkQueueSubmit", { queue: QUEUE, submitCount: 1, pSubmits: [{
 assert.equal(call("vkGetSemaphoreCounterValue", { device: DEVICE, semaphore: SEM, pValue: 0 }).pValue, timeline_initial + 2n);
 assert.equal(read32(mem_base + 64), 7, "the command buffer, recorded before the snapshot, runs after it");
 console.log("PASS: snapshots");
+
+{
+    const vk = gpu.venus.vk, pool = 0x7610, cb = 0x7611;
+    const original = vk.get_state();
+    vk.experimental_gpu_timestamps = true;
+    assert.equal(vk.get_state()[7], (original[7] || 0) | 4);
+    assert.throws(() => vk.set_state(original, []), /same experimental device profile/);
+    const info = call("vkGetPhysicalDeviceProperties", { physicalDevice: PHYSICAL_DEVICE, pProperties: {} });
+    assert.equal(info.pProperties.limits.timestampComputeAndGraphics, 1);
+    ring_write(encode(
+        ["vkCreateQueryPool", { device: DEVICE, pCreateInfo: { sType: 11, queryType: 2, queryCount: 2 }, pQueryPool: pool }],
+        ["vkAllocateCommandBuffers", { device: DEVICE, pAllocateInfo: { sType: 40, commandPool: POOL, commandBufferCount: 1 },
+            pCommandBuffers: [cb] }],
+        ["vkBeginCommandBuffer", { commandBuffer: cb, pBeginInfo: { sType: 42 } }],
+        ["vkCmdWriteTimestamp", { commandBuffer: cb, pipelineStage: 1, queryPool: pool, query: 0 }],
+        ["vkCmdWriteTimestamp2", { commandBuffer: cb, stage: 0x2000, queryPool: pool, query: 1 }],
+        ["vkEndCommandBuffer", { commandBuffer: cb }]));
+    const start = vx_log.length;
+    ring_write(encode(["vkQueueSubmit", { queue: QUEUE, submitCount: 1, pSubmits: [{ sType: 4, commandBufferCount: 1,
+        pCommandBuffers: [cb] }], fence: 0 }]));
+    assert.equal(vx_log.slice(start).filter(op => op === VX.WRITE_TIMESTAMP).length, 2);
+    const results = (stride, flags) => {
+        const reply = call("vkGetQueryPoolResults", { device: DEVICE, queryPool: pool, firstQuery: 0, queryCount: 2,
+            stride, dataSize: stride * 2, flags, pData: true });
+        assert.equal(reply.ret, 0);
+        return new DataView(Uint8Array.from(reply.pData).buffer);
+    };
+    const check = () => {
+        const full = results(16, 5), narrow = results(8, 4);
+        for(let index = 0; index < 2; index++)
+        {
+            const expected = timestamp_sample + BigInt(index);
+            assert.equal(full.getBigUint64(index * 16, true), expected);
+            assert.equal(full.getBigUint64(index * 16 + 8, true), 1n);
+            assert.equal(narrow.getUint32(index * 8, true), Number(expected & 0xffffffffn));
+            assert.equal(narrow.getUint32(index * 8 + 4, true), 1);
+        }
+    };
+    check();
+    const saved = await emulator.save_state();
+    await emulator.restore_state(saved);
+    check();
+    ring_write(encode(["vkDestroyQueryPool", { device: DEVICE, queryPool: pool }],
+        ["vkFreeCommandBuffers", { device: DEVICE, commandPool: POOL, commandBufferCount: 1, pCommandBuffers: [cb] }]));
+    gpu.venus.vk.experimental_gpu_timestamps = false;
+}
+console.log("PASS: exact GPU timestamp words, availability and snapshot restore");
+
+{
+    const vk = gpu.venus.vk;
+    const set = 0x7600, other_set = 0x7601, pipeline_layout = 0x7602, other_layout = 0x7603, cb = 0x7604;
+    const texel_buffer = 0x7605, view = 0x7606;
+    const before = vk.get_state();
+    vk.experimental_push_descriptor = vk.experimental_maintenance6 = vk.experimental_texel_buffers = true;
+    const set_info = { sType: 32, flags: 1, bindingCount: 2,
+        pBindings: [0, 3].map(binding => ({ binding, descriptorType: binding ? 5 : 6, descriptorCount: 1, stageFlags: 32 })) };
+    const make_set = id => ["vkCreateDescriptorSetLayout", { device: DEVICE, pCreateInfo: set_info, pSetLayout: id }];
+    const make_layout = (id, layout) => ["vkCreatePipelineLayout", { device: DEVICE, pPipelineLayout: id,
+        pCreateInfo: { sType: 30, setLayoutCount: 1, pSetLayouts: [layout], pushConstantRangeCount: 1,
+            pPushConstantRanges: [{ stageFlags: 32, offset: 0, size: 4 }] } }];
+    const push = (layout, binding, descriptor) => ["vkCmdPushDescriptorSet2", { commandBuffer: cb,
+        pPushDescriptorSetInfo: { sType: 1000545005, layout, set: 0, stageFlags: 32, descriptorWriteCount: 1,
+            pDescriptorWrites: [{ sType: 35, dstBinding: binding, descriptorCount: 1, ...descriptor }] } }];
+    ring_write(encode(make_set(set), make_set(other_set), make_layout(pipeline_layout, set), make_layout(other_layout, other_set),
+        ["vkCreateBuffer", { device: DEVICE, pBuffer: texel_buffer, pCreateInfo: { sType: 12, size: 4096,
+            pNext: { sType: 1000470006, usage: 12 } } }],
+        ["vkBindBufferMemory", { device: DEVICE, buffer: texel_buffer, memory: MEM, memoryOffset: 0 }],
+        ["vkCreateBufferView", { device: DEVICE, pView: view, pCreateInfo: { sType: 13, buffer: texel_buffer, offset: 256,
+            range: 32, format: 109, pNext: { sType: 1000470006, usage: 8 } } }],
+        ["vkAllocateCommandBuffers", { device: DEVICE, pAllocateInfo: { sType: 40, commandPool: POOL, commandBufferCount: 1 },
+            pCommandBuffers: [cb] }],
+        ["vkBeginCommandBuffer", { commandBuffer: cb, pBeginInfo: { sType: 42 } }],
+        push(pipeline_layout, 0, { descriptorType: 6, pBufferInfo: [{ buffer: BUF, offset: 0, range: 4 }] }),
+        push(other_layout, 3, { descriptorType: 5, pTexelBufferView: [view] }),
+        ["vkCmdPushConstants2", { commandBuffer: cb, pPushConstantsInfo: { sType: 1000545004, layout: other_layout,
+            stageFlags: 32, size: 4, pValues: Uint8Array.of(0x12, 0x34, 0x56, 0x78) } }],
+        ["vkEndCommandBuffer", { commandBuffer: cb }],
+        ["vkDestroyPipelineLayout", { device: DEVICE, pipelineLayout: pipeline_layout }],
+        ["vkDestroyPipelineLayout", { device: DEVICE, pipelineLayout: other_layout }],
+        ["vkDestroyDescriptorSetLayout", { device: DEVICE, descriptorSetLayout: set }],
+        ["vkDestroyDescriptorSetLayout", { device: DEVICE, descriptorSetLayout: other_set }]));
+    vk.experimental_core14 = true;
+    const uniform_view = 0x7607;
+    const create_r16 = pNext => call("vkCreateBufferView", { device: DEVICE, pView: uniform_view,
+        pCreateInfo: { sType: 13, buffer: texel_buffer, offset: 256, range: 32, format: 74, pNext } }).ret;
+    assert.equal(create_r16({ sType: 1000470006, usage: 8 }), -11);
+    assert.equal(create_r16(null), 0);
+    assert.equal(gpu.venus.contexts.get(CTX).objects.get(uniform_view).usage, 4);
+    ring_write(encode(["vkDestroyBufferView", { device: DEVICE, bufferView: uniform_view }]));
+    vk.experimental_core14 = false;
+    const submit = { queue: QUEUE, submitCount: 1, pSubmits: [{ sType: 4, waitSemaphoreCount: 1, pWaitSemaphores: [SEM],
+        pWaitDstStageMask: [32], commandBufferCount: 1, pCommandBuffers: [cb], signalSemaphoreCount: 1, pSignalSemaphores: [SEM],
+        pNext: { sType: 1000207003, waitSemaphoreValueCount: 1, pWaitSemaphoreValues: [timeline_initial + 3n],
+            signalSemaphoreValueCount: 1, pSignalSemaphoreValues: [timeline_initial + 4n] } }], fence: 0 };
+    ring_write(encode(["vkQueueSubmit", submit]));
+    const experimental = vk.get_state();
+    assert.throws(() => vk.set_state(before, []), /same experimental device profile/);
+    const checkpoint = await emulator.save_state();
+    vk.experimental_push_descriptor = vk.experimental_maintenance6 = vk.experimental_texel_buffers = false;
+    assert.throws(() => vk.set_state(experimental, []), /same experimental device profile/);
+    vk.experimental_push_descriptor = vk.experimental_maintenance6 = vk.experimental_texel_buffers = true;
+    vx_group_writes.length = vx_push_writes.length = 0;
+    await emulator.restore_state(checkpoint);
+    assert.deepEqual(vx_group_writes, [], "restored submission still waits on its timeline");
+    assert.equal(call("vkSignalSemaphore", { device: DEVICE, pSignalInfo: { sType: 1000207005,
+        semaphore: SEM, value: timeline_initial + 3n } }).ret, 0);
+    assert.equal(call("vkGetSemaphoreCounterValue", { device: DEVICE, semaphore: SEM, pValue: 0 }).pValue, timeline_initial + 4n);
+    assert.deepEqual(vx_group_writes, [
+        [65536, 1, 0, 0, 6, mem_rid, 0, 0, 0, 4],
+        [65536, 2, 0, 0, 6, mem_rid, 0, 0, 0, 4, 3, 0, 5, mem_rid, 109, 256, 0, 32],
+    ], "incremental pushes retain earlier bindings across a compatible layout and restore");
+    assert.deepEqual(vx_push_writes, [[0, 4, 32, 0x78563412]]);
+    ring_write(encode(["vkFreeCommandBuffers", { device: DEVICE, commandPool: POOL, commandBufferCount: 1, pCommandBuffers: [cb] }],
+        ["vkDestroyBufferView", { device: DEVICE, bufferView: view }], ["vkDestroyBuffer", { device: DEVICE, buffer: texel_buffer }]));
+    vk.experimental_push_descriptor = vk.experimental_maintenance6 = vk.experimental_texel_buffers = false;
+}
+console.log("PASS: P3 push bindings and stage constants replay after a snapshot waits on a timeline");
 
 // gralloc's buffers (Android: docs/plan/arm64-virt-android16-plan.md P11.4): the
 // modifier and foreign queue extensions without the dma-buf ones (Mesa's
@@ -1181,6 +1695,46 @@ console.log("PASS: transform feedback's commands and queries");
     const compatible = pipeline(device, compatible_pipeline, 0x3098, 0x3099, control);
     const unsupported = pipeline(device, rejected_pipeline, 0x3095, 0x3096, shader("vulkan-memory-model"));
     const objects = gpu.venus.contexts.get(CTX).objects;
+    model.experimental_maintenance5 = model.experimental_linear_transfer = true;
+    const linear = 0x30a0;
+    const info = { sType: 14, imageType: 1, format: 37, extent: { width: 9, height: 3, depth: 1 },
+        mipLevels: 1, arrayLayers: 1, samples: 1, tiling: 1, usage: 3 };
+    const subresource = { sType: 1000338003, imageSubresource: { aspectMask: 1, mipLevel: 0, arrayLayer: 0 } };
+    const pLayout = { sType: 1000338002 };
+    assert.equal(call("vkCreateImage", { device: DEVICE, pImage: linear, pCreateInfo: info }).ret, 0);
+    const actual_layout = call("vkGetImageSubresourceLayout2", { device: DEVICE, image: linear,
+        pSubresource: subresource, pLayout }).pLayout.subresourceLayout;
+    const prospective_layout = call("vkGetDeviceImageSubresourceLayout", { device: DEVICE, pInfo: { sType: 1000470004,
+        pCreateInfo: info, pSubresource: subresource }, pLayout }).pLayout.subresourceLayout;
+    assert.deepEqual(prospective_layout, actual_layout);
+    assert.deepEqual(actual_layout, { offset: 0, size: 768, rowPitch: 256, arrayPitch: 768, depthPitch: 768 });
+    const layered = 0x30a4;
+    const layered_info = { ...info, mipLevels: 2, arrayLayers: 2 };
+    const mip_layer = { ...subresource, imageSubresource: { aspectMask: 1, mipLevel: 1, arrayLayer: 1 } };
+    assert.equal(call("vkCreateImage", { device: DEVICE, pImage: layered, pCreateInfo: layered_info }).ret, 0);
+    const expected_layer = { offset: 1792, size: 256, rowPitch: 256, arrayPitch: 256, depthPitch: 256 };
+    assert.deepEqual(call("vkGetImageSubresourceLayout", { device: DEVICE, image: layered,
+        pSubresource: mip_layer.imageSubresource }).pLayout, expected_layer);
+    assert.deepEqual(call("vkGetImageSubresourceLayout2", { device: DEVICE, image: layered, pSubresource: mip_layer,
+        pLayout }).pLayout.subresourceLayout, expected_layer);
+    assert.deepEqual(call("vkGetDeviceImageSubresourceLayout", { device: DEVICE, pInfo: { sType: 1000470004,
+        pCreateInfo: layered_info, pSubresource: mip_layer }, pLayout }).pLayout.subresourceLayout, expected_layer);
+    ring_write(encode(["vkDestroyImage", { device: DEVICE, image: layered }]));
+    const inline = { ...ordinary.pCreateInfos[0], stage: { ...ordinary.pCreateInfos[0].stage, module: 0,
+        pNext: { sType: 16, pCode: control, codeSize: control.byteLength } } };
+    const objects_before = objects.size;
+    model.send();
+    const first_op = vx_log.length;
+    assert.equal(call("vkCreateComputePipelines", { ...ordinary, pPipelines: [0x30a1], pCreateInfos: [inline] }).ret, 0);
+    model.send();
+    assert.equal(objects.size, objects_before + 1, "the inline shader does not retain a guest handle");
+    assert.deepEqual(vx_log.slice(first_op).filter(op => [VX.SHADER_CREATE, VX.PIPELINE_CREATE, VX.DESTROY].includes(op)),
+        [VX.SHADER_CREATE, VX.PIPELINE_CREATE, VX.DESTROY]);
+    assert.equal(call("vkCreateComputePipelines", { ...ordinary, pPipelines: [0x30a2],
+        pCreateInfos: [{ ...inline, flags: 0, pNext: { sType: 1000470005, flags: 0x100 } }] }).ret, 1000297000);
+    assert.ok(!objects.has(0x30a2));
+    ring_write(encode(["vkDestroyImage", { device: DEVICE, image: linear }], ["vkDestroyPipeline", { device: DEVICE, pipeline: 0x30a1 }]));
+    model.experimental_maintenance5 = model.experimental_linear_transfer = false;
     const cache_batch = (stop, first) => {
         const requested = [first, first + 1, first + 2];
         const create = ordinary.pCreateInfos[0];
@@ -1206,11 +1760,75 @@ console.log("PASS: transform feedback's commands and queries");
     ring_write(encode(["vkCreateComputePipelines", unsupported]));
     assert.equal(read32(ring_base + STATUS) & 2, 2, "the asynchronous experimental rejection is fatal");
     assert.equal(gpu.venus.stats.failures.vkCreateComputePipelines, -8);
-    assert.match(gpu.venus.stats.last_error, /vkCreateComputePipelines:.*unsupported storage member layout/);
+    assert.match(gpu.venus.stats.last_error, /vkCreateComputePipelines:.*storage binding outside pipeline layout/);
     assert.ok(!objects.has(rejected_pipeline));
     model.experimental_serial_compute = false;
 }
 console.log("PASS: experimental serial compute pipeline rejection through the Venus ring");
+
+// Mutate only an input builtin or an access-chain index in the positive
+// guest fixtures. Both variants remain well-typed SPIR-V.
+{
+    const { prepare_serial_compute, lower_bidirectional_stage_memory_model, lower_serial_stage_memory_model } =
+        await import("../../src/graphics_adapters/virtio_gpu/venus_serial_compute.js");
+    const words = file => new Uint32Array(Uint8Array.from(readFileSync(
+        new URL("../glbridge/venus_p3/spirv/" + file + ".spv", import.meta.url))).buffer);
+    const mixed = words("device-mixed-memory.comp");
+    const compute = () => prepare_serial_compute(new Uint8Array(mixed.buffer), "main", {}, 1);
+    assert.equal(compute().serialize_lanes, true);
+    for(let i = 5; i < mixed.length; i += mixed[i] >>> 16)
+        if((mixed[i] & 0xffff) === 71 && mixed[i + 2] === 11 && mixed[i + 3] === 26) mixed[i + 3] = 28; // WorkgroupId -> GlobalInvocationId
+    assert.throws(compute, /workgroup-uniform barriers/);
+    const vertex = words("stage-memory-order-bidirectional.vert");
+    const lower = () => lower_bidirectional_stage_memory_model(new Uint8Array(vertex.buffer), 1);
+    assert.ok(lower());
+    const chains = new Map();
+    let acquire, release;
+    for(let i = 5; i < vertex.length; i += vertex[i] >>> 16)
+    {
+        const op = vertex[i] & 0xffff;
+        if(op === 65) chains.set(vertex[i + 2], i);
+        if(op === 227) acquire = chains.get(vertex[i + 3]);
+        if(op === 228) release = chains.get(vertex[i + 1]);
+    }
+    assert.ok(acquire && release && vertex[acquire + 4] !== vertex[release + 4]);
+    vertex[acquire + 4] = vertex[release + 4];
+    assert.equal(lower(), null, "same-stage release and acquire may touch the same word");
+    assert.ok(lower_serial_stage_memory_model(new Uint8Array(vertex.buffer), 1));
+    for(const [ext, stage] of [["vert", 1], ["frag", 16]])
+    {
+        const bytes = new Uint8Array(words("stage-memory-order-serial." + ext).buffer);
+        assert.equal(lower_bidirectional_stage_memory_model(bytes, stage), null);
+        assert.ok(lower_serial_stage_memory_model(bytes, stage));
+        const code = new Uint32Array(bytes.buffer), constants = new Map();
+        let limit_operand, counter, visibility_scope;
+        for(let i = 5; i < code.length; i += code[i] >>> 16)
+        {
+            const op = code[i] & 0xffff;
+            if(op === 43) constants.set(code[i + 3], code[i + 2]);
+            if(op === 178) // OpULessThanEqual
+            {
+                limit_operand = i + 4;
+                counter = code[i + 3];
+            }
+            if(op === 61 && code[i + 4] === 0x30) visibility_scope = i + 5;
+        }
+        let initial_operand;
+        for(let i = 5; i < code.length; i += code[i] >>> 16)
+            if((code[i] & 0xffff) === 245 && code[i + 2] === counter) initial_operand = i + 3; // OpPhi
+        assert.ok(limit_operand && initial_operand && visibility_scope && constants.has(0x80000000) && constants.has(0xffffffff) && constants.has(0));
+        const original = code[limit_operand], initial = code[initial_operand];
+        code[limit_operand] = constants.get(0x80000000);
+        assert.equal(lower_serial_stage_memory_model(bytes, stage), null, "stage loop exceeds the proven budget");
+        code[limit_operand] = code[initial_operand] = constants.get(0xffffffff);
+        assert.equal(lower_serial_stage_memory_model(bytes, stage), null, "increment wraps after the final allowed iteration");
+        code[limit_operand] = original;
+        code[initial_operand] = initial;
+        code[visibility_scope] = constants.get(0);
+        assert.equal(lower_serial_stage_memory_model(bytes, stage), null, "cross-device visibility exceeds a single GPU queue");
+    }
+}
+console.log("PASS: workgroup-uniform barrier and bidirectional graphics admission");
 
 // Destroying the context
 assert.equal(command(0x0201), OK, "CTX_DESTROY");

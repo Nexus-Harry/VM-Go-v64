@@ -1,8 +1,5 @@
 // Opt-in P1 guest regression. The driver, address-bearing allocations, compute
 // pipeline and mapped records stay live while the host restores the whole VM.
-int access(const char *, int);
-int usleep(unsigned);
-
 static int address_buffer(VkDeviceSize size, VkBuffer *buffer)
 {
     VkBufferCreateInfo info = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,

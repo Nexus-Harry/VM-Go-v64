@@ -400,11 +400,15 @@ impl Lowering {
         let element = self.types[&ty][2];
         let (scalar, rows) = match self.type_op(element) {
             OP_TYPE_INT | OP_TYPE_FLOAT => (element, 1),
-            OP_TYPE_VECTOR if self.types[&element][3] == 2 => (self.types[&element][2], 2),
+            OP_TYPE_VECTOR => (self.types[&element][2], self.types[&element][3]),
             _ => return None,
         };
-        if !matches!(stride, 8 | 16) || stride <= rows * 4 ||
-            !matches!(self.type_op(scalar), OP_TYPE_INT | OP_TYPE_FLOAT) || self.types[&scalar][2] != 32 ||
+        let bytes = match (self.type_op(scalar), self.types.get(&scalar)?.get(2)?) {
+            (OP_TYPE_FLOAT, 16) => 2,
+            (OP_TYPE_INT | OP_TYPE_FLOAT, 32) => 4,
+            _ => return None,
+        };
+        if !matches!(stride, 8 | 16) || stride <= (if rows == 3 { 4 } else { rows }) * bytes ||
             wrappers.iter().any(|&w| self.array_stride(w).is_none()) {
             return None;
         }
@@ -414,8 +418,11 @@ impl Lowering {
             Some(l) => self.constant_value(l)?,
             None => 0,
         };
-        let vector = self.vector(scalar, stride / 4);
-        let stored = self.array(vector, length, stride);
+        // A vec4 of half scalars spans eight bytes. Wrap it for a
+        // larger explicit array stride without touching the padding.
+        let vector = self.vector(scalar, (stride / bytes).min(4));
+        let stored_vector = if stride > bytes * 4 { self.padded_element(vector) } else { vector };
+        let stored = self.array(stored_vector, length, stride);
         let mut wrapper_storage = Vec::new();
         let mut inner = stored;
         for &w in wrappers.iter().rev() {
@@ -427,7 +434,7 @@ impl Lowering {
         wrapper_storage.reverse();
         let b = self.bads.len();
         self.bads.push(Bad { matrix: ty, column: element, float: scalar, columns, rows, row_major: false, vectors: columns, vector,
-            stored_vector: vector, stored, wrappers,
+            stored_vector, stored, wrappers,
             wrapper_storage, padded: true });
         self.bad_of.insert((s, m), b);
         Some(b)
@@ -536,6 +543,37 @@ impl Lowering {
         bad.wrappers.get(depth).copied().unwrap_or(bad.matrix)
     }
 
+    // Naga upgrades atomic workgroup members in place. A whole-structure
+    // load would then copy atomic handles instead of their integer values.
+    // Read each leaf at the original load and rebuild the value type.
+    fn workgroup_load(&mut self, pointer: u32, ty: u32, result: u32, body: &mut Vec<Vec<u32>>, depth: u32) -> Option<()> {
+        if depth > 32 || body.len() > 65536 { return None; }
+        let t = self.types.get(&ty)?;
+        let children = match Self::op(t) {
+            OP_TYPE_STRUCT => t[2..].to_vec(),
+            OP_TYPE_ARRAY => {
+                let n = self.constant_value(t[3])?;
+                if n > 4096 { return None; }
+                vec![t[2]; n as usize]
+            }
+            _ => {
+                body.push(instruction(OP_LOAD, &[ty, result, pointer]));
+                return Some(());
+            }
+        };
+        let mut parts = vec![ty, result];
+        for (index, child) in children.into_iter().enumerate() {
+            let address = self.fresh();
+            let value = self.fresh();
+            let ptr = self.pointer(4, child);
+            body.push(instruction(OP_ACCESS_CHAIN, &[ptr, address, pointer, self.constant(index as u32)]));
+            self.workgroup_load(address, child, value, body, depth + 1)?;
+            parts.push(value);
+        }
+        body.push(instruction(OP_COMPOSITE_CONSTRUCT, &parts));
+        Some(())
+    }
+
     fn run(mut self) -> Option<(Vec<u32>, u32)> {
         // the variables of laid out memory, and the pointer types to redirect
         let mut ptrs: BTreeMap<u32, Ptr> = BTreeMap::new();
@@ -549,7 +587,16 @@ impl Lowering {
                 redirect.insert(id, p);
             }
         }
-        if redirect.is_empty() {
+        let mut shared = BTreeSet::new();
+        if self.instructions.iter().any(|w| (227..=242).contains(&Self::op(w))) {
+            for w in &self.instructions {
+                if w.len() >= 4 && matches!(Self::op(w), OP_VARIABLE | OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN) &&
+                    matches!(self.types.get(&w[1]).map(Vec::as_slice), Some([_, _, 4, _])) {
+                    shared.insert(w[2]);
+                }
+            }
+        }
+        if redirect.is_empty() && shared.is_empty() {
             return None;
         }
         let pointer_info = |types: &BTreeMap<u32, Vec<u32>>, ty: u32| types.get(&ty).filter(|w| Lowering::op(w) == OP_TYPE_POINTER).map(|w| (w[2], w[3]));
@@ -572,6 +619,10 @@ impl Lowering {
                 OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if w.len() >= 4 && ptrs.contains_key(&w[3]) => {
                     self.chain(w, &mut ptrs, &mut body)?;
                 },
+                OP_LOAD if w.len() == 4 && shared.contains(&w[3]) &&
+                    matches!(self.type_op(w[1]), OP_TYPE_STRUCT | OP_TYPE_ARRAY) => {
+                    self.workgroup_load(w[3], w[1], w[2], &mut body, 0)?;
+                }
                 OP_LOAD if w.len() >= 4 && ptrs.contains_key(&w[3]) => {
                     if w.len() > 4 && w[4] != 0 && w[4] != 2 {
                         // (memory operands other than Aligned: not done)
@@ -1100,4 +1151,23 @@ pub fn lower(words: &[u32]) -> Vec<u32> {
         },
         None => words.to_vec(),
     }
+}
+
+/// A tightly packed three-component matrix axis has a 12-byte stride.
+/// An outer array can still have a perfectly aligned stride, so validating
+/// the outermost WGSL layout alone will not detect this mismatch.
+pub(super) fn packed_matrix(words: &[u32]) -> bool {
+    let mut at = 5;
+    while let Some(&header) = words.get(at) {
+        let len = (header >> 16) as usize;
+        if len == 0 || len > words.len() - at || header & 65535 == spirv::Op::Function as u32 {
+            break;
+        }
+        if len == 5 && header & 65535 == OP_MEMBER_DECORATE &&
+            words[at + 3] == DECORATION_MATRIX_STRIDE && words[at + 4] == 12 {
+            return true;
+        }
+        at += len;
+    }
+    false
 }

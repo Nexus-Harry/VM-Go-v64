@@ -7,6 +7,9 @@
 // start with a 64-bit count (1 or 0 for a pointer to one value).
 
 const MAX_COUNT = 1 << 24;
+// Raw host image payloads count bytes, not decoded elements. A single
+// 4096 x 4096 RGBA8 transfer already needs 64 MiB.
+const MAX_IMAGE_COPY_BYTES = 128 << 20;
 
 /**
  * Reads a command stream
@@ -70,11 +73,13 @@ VenusReader.prototype.ring_id = function()
     return this.view.getUint32(at + 4, true).toString(16).padStart(8, "0") + this.view.getUint32(at, true).toString(16).padStart(8, "0");
 };
 
-/** an array's size */
-VenusReader.prototype.size = function()
+/** an array's size
+ * @param {number=} limit
+ */
+VenusReader.prototype.size = function(limit = MAX_COUNT)
 {
     const n = this.u64();
-    if(n > MAX_COUNT) throw new Error("venus: array of " + n);
+    if(n > limit) throw new Error("venus: array of " + n);
     return n;
 };
 

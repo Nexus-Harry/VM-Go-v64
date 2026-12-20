@@ -4,7 +4,7 @@
 import { VX } from "../renderer_protocol.js";
 
 const LOW_BASE = 0xffffff00, HIGH_BASE = 0x12345;
-const MAX_ALLOCATIONS = 4, MAX_BYTES = 128 * 1024 * 1024;
+const ADDRESS_BINDINGS = 4, MAX_BYTES = 128 * 1024 * 1024;
 const MAX_ALIAS_VARIANTS = 16;
 const DUMMY_STRIDE = 256;
 export const LEGACY_ADDRESS_SET = 1, ADDRESS_EXTENSION = "VK_KHR_buffer_device_address";
@@ -16,10 +16,27 @@ function require_address(condition, reason)
 
 export function reserve_address_slot(ctx, device, memory)
 {
-    const used = new Set([...ctx.objects.values()].filter(m => m.address_device === device).map(m => m.address_slot));
+    const live = [...ctx.objects.values()].filter(m => m.address_device === device);
+    const used = new Set(live.map(m => m.address_slot));
     let slot = 1;
-    while(used.has(slot)) slot++;
-    if(slot > MAX_ALLOCATIONS || memory.size > MAX_BYTES) return false;
+    while(slot < ADDRESS_BINDINGS && used.has(slot)) slot++;
+    if(memory.size > MAX_BYTES) return false;
+    if(slot === ADDRESS_BINDINGS)
+    {
+        // Keep the first three direct bindings. The last binding is a
+        // virtual range with stable, disjoint offsets until each free.
+        let offset = 0;
+        const packed = live.filter(m => m.address_slot === slot);
+        packed.sort((a, b) => (a.address_offset || 0) - (b.address_offset || 0));
+        for(const m of packed)
+        {
+            const start = m.address_offset || 0;
+            if(offset + memory.size <= start) break;
+            offset = Math.ceil((start + m.size) / DUMMY_STRIDE) * DUMMY_STRIDE;
+        }
+        if(offset + memory.size > MAX_BYTES) return false;
+        memory.address_offset = offset;
+    }
     memory.address_device = device;
     memory.address_slot = slot;
     return true;
@@ -29,33 +46,93 @@ export function buffer_address(device, buffer)
 {
     const memory = buffer?.memory;
     if(!device?.experimental_address || memory?.address_device !== device || !(buffer.usage & 0x20000)) return 0;
-    return (HIGH_BASE + memory.address_slot) * 0x100000000 + LOW_BASE + buffer.offset;
+    return (HIGH_BASE + memory.address_slot) * 0x100000000 + LOW_BASE + (memory.address_offset || 0) + buffer.offset;
+}
+
+// Materialize the shared binding in command order. All draws in one
+// render pass share its contents. A dispatch publishes its writes before
+// the next command. Only actual allocation bytes are copied back.
+export function publish_address_space(vk, cb)
+{
+    const packed = cb.packed_address;
+    if(!packed) return;
+    for(const m of packed.parts)
+        vk.vx.command(VX.COPY_BUFFER, [packed.rid, m.address_offset || 0, 0, m.rid, 0, 0, Math.ceil(m.size / 4) * 4, 0]);
+    vk.vx.command(VX.DESTROY, [packed.rid]);
+    cb.packed_address = null;
+}
+
+// A descriptor set may contain arrays of addressable buffers that are
+// accessed exclusively through physical pointers. Only descriptors declared
+// by the shader need a second access path into the physical bank.
+const descriptorBindings = new WeakMap();
+function address_descriptor(pipeline, group, binding)
+{
+    let used = descriptorBindings.get(pipeline);
+    if(!used)
+    {
+        used = new Set();
+        const sources = pipeline.address_stages || [{ bytes: pipeline.address_spirv }];
+        for(const { bytes } of sources)
+        {
+            if(!bytes) return true;
+            const aligned = bytes.byteOffset % 4 ? Uint8Array.from(bytes) : bytes;
+            const sets = new Map(), bindings = new Map();
+            for(const [op, w] of instructions(new Uint32Array(aligned.buffer, aligned.byteOffset, aligned.byteLength / 4)))
+            {
+                if(op !== SPV.Decorate) continue;
+                if(w[1] === 34) sets.set(w[0], w[2]);
+                if(w[1] === 33) bindings.set(w[0], w[2]);
+            }
+            for(const [id, slot] of bindings) used.add((sets.get(id) ?? 0) + ":" + slot);
+        }
+        descriptorBindings.set(pipeline, used);
+    }
+    return used.has(group + ":" + binding);
 }
 
 /** Bind live allocations directly and use a shared binding for storage aliases. */
 export function bind_address_space(vk, ctx, pipeline, cb, write)
 {
     const { address_device: device, address_set = LEGACY_ADDRESS_SET } = pipeline;
-    const memories = Array(MAX_ALLOCATIONS).fill(null);
+    const point = pipeline.bind_point ?? 1;
+    const bindingsBySet = point ? cb.address_sets : cb.graphics_address_sets;
+    const memories = Array(ADDRESS_BINDINGS).fill(null), parts = [];
     for(const m of ctx.objects.values())
     {
-        if(m.type === "memory" && m.address_device === device) memories[m.address_slot - 1] = m;
+        if(m.type !== "memory" || m.address_device !== device) continue;
+        memories[m.address_slot - 1] = m;
+        if(m.address_slot === ADDRESS_BINDINGS) parts.push(m);
+        write(m, 0, m.size);
+    }
+    if(parts.length > 1 || parts[0]?.address_offset)
+    {
+        if(!cb.packed_address)
+        {
+            const rid = vk.new_rid();
+            const size = Math.max(...parts.map(m => (m.address_offset || 0) + Math.ceil(m.size / 4) * 4));
+            vk.vx.command(VX.MEMORY_CREATE, [rid, size, 0]);
+            for(const m of parts)
+                vk.vx.command(VX.COPY_BUFFER, [m.rid, 0, 0, rid, m.address_offset || 0, 0, Math.ceil(m.size / 4) * 4, 0]);
+            cb.packed_address = { rid, size, parts };
+        }
+        memories[ADDRESS_BINDINGS - 1] = cb.packed_address;
     }
     const aliases = [];
-    for(const [group, bindings] of [...(cb.address_sets || [])].sort(([a], [b]) => a - b))
+    for(const [group, bindings] of [...(bindingsBySet || [])].sort(([a], [b]) => a - b))
     {
         for(const d of bindings)
         {
-            const slot = memories.indexOf(d.memory);
-            if(slot < 0) continue;
-            require_address(d.element === 0 && (d.type === 7 || d.type === 9), "address alias requires a single storage buffer descriptor");
+            if(d.memory.address_device !== device || !address_descriptor(pipeline, group, d.binding)) continue;
+            const slot = d.memory.address_slot - 1;
+            require_address(d.element === 0 && [6, 7, 8, 9].includes(d.type), "address alias requires a single buffer descriptor");
             require_address(d.offset >= 0 && d.offset % 4 === 0 && d.size >= 4 && d.offset + d.size <= d.memory.size,
                 "address alias requires an aligned range in the allocation");
-            aliases.push({ group, binding: d.binding, slot, offset: d.offset, size: d.size });
+            aliases.push({ group, binding: d.binding, slot, offset: d.offset + (d.memory.address_offset || 0), size: d.size });
         }
     }
-    vk.vx.command(VX.BIND_PIPELINE, [aliases.length ? alias_pipeline(vk, pipeline, aliases) : pipeline.rid]);
-    const dummy_size = MAX_ALLOCATIONS * DUMMY_STRIDE;
+    vk.vx.command(VX.BIND_PIPELINE, [aliases.length || pipeline.address_deferred ? alias_pipeline(vk, pipeline, aliases) : pipeline.rid]);
+    const dummy_size = ADDRESS_BINDINGS * DUMMY_STRIDE;
     if(device.address_dummy_size !== dummy_size && memories.includes(null))
     {
         if(device.address_dummy) vk.vx.command(VX.DESTROY, [device.address_dummy]);
@@ -67,38 +144,49 @@ export function bind_address_space(vk, ctx, pipeline, cb, write)
     for(const [slot, memory] of memories.entries())
     {
         words.push(slot, 0, 7, memory ? memory.rid : device.address_dummy, 0, memory ? 0 : slot * DUMMY_STRIDE, 0, memory ? Math.ceil(memory.size / 4) * 4 : 4);
-        if(memory) write(memory, 0, memory.size);
     }
-    vk.vx.command(VX.SET_BIND_GROUP, [1 << 16 | address_set, MAX_ALLOCATIONS, ...words]);
+    vk.vx.command(VX.SET_BIND_GROUP, [point << 16 | address_set, ADDRESS_BINDINGS, ...words]);
 }
 
 function alias_pipeline(vk, pipeline, aliases)
 {
     const { address_spirv, address_desc } = pipeline;
-    require_address(address_spirv && address_desc && !address_desc.null_descriptors, "address alias requires a supported compute pipeline");
+    require_address((address_spirv || pipeline.address_stages) && address_desc && (!aliases.length || !address_desc.null_descriptors), "address alias requires a supported pipeline");
     const variants = pipeline.address_variants || (pipeline.address_variants = new Map());
     const key = aliases.map(a => [a.group, a.binding, a.slot, a.offset, a.size].join(",")).join(":");
     if(variants.has(key)) return variants.get(key);
-    const shader = lower_address_module(address_spirv, pipeline.address_set, aliases);
-    require_address(shader, "address alias shader is unavailable");
-    const shader_id = vk.new_rid(), pipeline_id = vk.new_rid();
-    const desc = { ...address_desc, stages: [{ ...address_desc.stages[0], shader: shader_id }] };
+    // A guest may destroy its shader modules before the first draw.
+    // Recreate every stage from the pipeline's retained SPIR-V.
+    const sources = pipeline.address_stages || [{ address: true, bytes: address_spirv }];
+    const shaders = sources.map(({ address, bytes }) => {
+        const shader = address ? lower_address_module(bytes, pipeline.address_set, aliases) : bytes;
+        require_address(shader, "address alias shader is unavailable");
+        return shader;
+    });
+    const pipeline_id = vk.new_rid();
+    const stages = address_desc.stages.map((stage, i) => {
+        const shader = vk.new_rid();
+        vk.vx.command(VX.SHADER_CREATE, [shader, shaders[i].length], shaders[i]);
+        return { ...stage, shader };
+    });
+    const desc = { ...address_desc, stages };
     if(variants.size >= MAX_ALIAS_VARIANTS)
     {
         const [old_key, old_id] = variants.entries().next().value;
         variants.delete(old_key);
         vk.vx.command(VX.DESTROY, [old_id]);
     }
-    vk.vx.command(VX.SHADER_CREATE, [shader_id, shader.length], shader);
     vk.vx.command(VX.PIPELINE_CREATE, [pipeline_id], new TextEncoder().encode(JSON.stringify(desc)));
-    vk.vx.command(VX.DESTROY, [shader_id]);
+    for(const stage of stages) vk.vx.command(VX.DESTROY, [stage.shader]);
     variants.set(key, pipeline_id);
     return pipeline_id;
 }
 
 const SPV = {
+    AtomicLoad: 227, AtomicStore: 228, AtomicAnd: 240, AtomicOr: 241,
+    ExtInstImport: 11, ExtInst: 12, UConvert: 113, FConvert: 115, Not: 200,
     Name: 5, MemberName: 6, Line: 8, NoLine: 317, TypeBool: 20,
-    Extension: 10, MemoryModel: 14, EntryPoint: 15, Capability: 17, TypeVoid: 19, TypeInt: 21, TypeFloat: 22, TypeVector: 23,
+    Extension: 10, MemoryModel: 14, EntryPoint: 15, Capability: 17, TypeVoid: 19, TypeInt: 21, TypeFloat: 22, TypeVector: 23, TypeMatrix: 24,
     TypeArray: 28, TypeRuntimeArray: 29, TypeStruct: 30, TypePointer: 32, TypeFunction: 33, TypeForwardPointer: 39,
     Constant: 43, ConstantComposite: 44, ConstantNull: 46,
     Function: 54, FunctionParameter: 55, FunctionEnd: 56, FunctionCall: 57, Variable: 59, Load: 61, Store: 62, CopyMemory: 63,
@@ -134,7 +222,7 @@ export function lower_address_module(bytes, descriptor_set, aliases = [])
     if(words[0] !== 0x07230203) return null;
     const ops = instructions(words);
     if(!ops.some(([op, w]) => op === SPV.MemoryModel && w[0] === 5348)) return null;
-    require_address(words.length <= 16384 && words[3] > 0 && words[3] <= 65536, "shader exceeds the address prototype budget");
+    require_address(words.length <= 65536 && words[3] > 0 && words[3] <= 65536, "shader exceeds the address translation budget");
     const out = Array.from(words.subarray(0, 5));
     let bound = words[3];
     const id = () => bound++;
@@ -148,8 +236,15 @@ export function lower_address_module(bytes, descriptor_set, aliases = [])
     const types = new Map(ops.filter(([op]) => op >= 19 && op < 39).map(([op, w]) => [w[0], [op, w]]));
     const physicalTypes = new Map(), valueTypes = new Map(), constants = new Map(), strides = new Map(), offsets = new Map();
     const bindings = new Map(), sets = new Map();
-    const globals = Array.from({ length: MAX_ALLOCATIONS }, id), array = id(), block = id(), blockPtr = id();
-    const existingPtr = findType(SPV.TypePointer, 12, u32), wordPtr = existingPtr || id();
+    const matrices = new Map(), rowMajor = new Set();
+    const globals = Array.from({ length: ADDRESS_BINDINGS }, id), array = id(), block = id(), blockPtr = id();
+    // The physical bank stores raw words. Signed extrema require a
+    // signed atomic pointer, while arithmetic and bitwise operations
+    // preserve their bits with either interpretation.
+    const signedExtrema = ops.some(([op]) => op === 236 || op === 238);
+    const cell = signedExtrema ? findType(SPV.TypeInt, 32, 1) : u32;
+    require_address(cell, "missing physical atomic integer type");
+    const existingPtr = findType(SPV.TypePointer, 12, cell), wordPtr = existingPtr || id();
     const loads = id(), stores = id();
     const literals = new Map();
     const c = v => {
@@ -167,8 +262,10 @@ export function lower_address_module(bytes, descriptor_set, aliases = [])
             if(aliases.length && w[1] === 33) bindings.set(w[0], w[2]);
             if(aliases.length && w[1] === 34) sets.set(w[0], w[2]);
         }
+        if(op === SPV.MemberDecorate && w[2] === 7) matrices.set(w[0] + ":" + w[1], w[3]);
+        if(op === SPV.MemberDecorate && w[2] === 4) rowMajor.add(w[0] + ":" + w[1]);
         if(op === SPV.MemberDecorate && w[2] === 35) offsets.set(w[0] + ":" + w[1], w[3]);
-        if(op === SPV.EntryPoint) require_address(w[0] === 5, "compute stages only");
+        if(op === SPV.EntryPoint) require_address([0, 4, 5].includes(w[0]), "unsupported buffer address stage");
         if(op === SPV.MemoryModel) require_address(w[1] === 1, "expected GLSL450 memory model");
         if(op === SPV.Function) inFunction = true;
         if(w.length >= 2 && types.has(w[0]) && (inFunction || op === SPV.Variable || op >= 41 && op <= 52)) valueTypes.set(w[1], w[0]);
@@ -185,19 +282,38 @@ export function lower_address_module(bytes, descriptor_set, aliases = [])
             const alias = byBinding.get(sets.get(w[1]) + ":" + bindings.get(w[1]));
             if(!alias) continue;
             const pointee = types.get(w[0])?.[1][2];
-            require_address(w[2] === 12 && types.get(pointee)?.[0] === SPV.TypeStruct,
-                "address alias requires a StorageBuffer block");
+            require_address((w[2] === 12 || w[2] === 2) && types.get(pointee)?.[0] === SPV.TypeStruct,
+                "address alias requires a uniform or storage block");
             const access = { ...alias, load: id(), store: id() };
             aliasRoots.set(w[1], access);
             aliasPointers.set(w[1], access);
         }
         if(aliasedChain(op) && aliasPointers.has(w[2])) aliasPointers.set(w[1], aliasPointers.get(w[2]));
     }
+    // Once a physical pointer or an aliased descriptor has been converted
+    // to word accesses its old block layout is no longer used by the GPU.
+    // Do not expose dead matrix strides to WebGPU's typed block importer.
+    const liveBlocks = new Set();
+    const visitType = type => {
+        if(liveBlocks.has(type) || physicalTypes.has(type)) return;
+        liveBlocks.add(type);
+        const [op, args] = types.get(type) || [];
+        if(op === SPV.TypePointer) visitType(args[2]);
+        if(op === SPV.TypeStruct) args.slice(1).forEach(visitType);
+        if(op === SPV.TypeArray || op === SPV.TypeRuntimeArray) visitType(args[1]);
+    };
+    for(const [op, w] of ops) if(op === SPV.Variable && !aliasRoots.has(w[1])) visitType(w[0]);
     const zeroAddress = aliasRoots.size ? id() : 0;
     const address = v => physicalTypes.has(valueTypes.get(v));
     const word = t => {
         const [op, args] = types.get(t) || [];
         return t === u32 || (op === SPV.TypeInt || op === SPV.TypeFloat) && args[1] === 32;
+    };
+    const scalarBytes = type => {
+        if(word(type)) return 4;
+        const [op, args] = types.get(type) || [];
+        if(op === SPV.TypeInt && args[1] === 8) return 1;
+        return (op === SPV.TypeInt || op === SPV.TypeFloat) && args[1] === 16 ? 2 : 0;
     };
     const unsigned = (value, type) => {
         require_address(word(type), "physical memory access must target a 32-bit scalar");
@@ -256,9 +372,12 @@ export function lower_address_module(bytes, descriptor_set, aliases = [])
         high = binary(SPV.ISub, high, result(SPV.Select, u32, positive, c(0), c(stride)));
         return addAddress(base, low, high);
     };
+    // Matrix layout belongs to the enclosing block member. Preserve it
+    // across access chains that stop at a matrix or one of its columns.
+    const matrixMembers = new Map(), vectorStrides = new Map();
     const chain = (op, w, pointer, pointee, resultPointee) => {
         const baseType = valueTypes.get(w[2]);
-        let first = 3;
+        let first = 3, matrix = matrixMembers.get(w[2]), componentStride = vectorStrides.get(w[2]);
         if(op === SPV.PtrAccessChain || op === SPV.InBoundsPtrAccessChain)
         {
             pointer = elementAddress(pointer, w[3], strides.get(baseType));
@@ -272,24 +391,153 @@ export function lower_address_module(bytes, descriptor_set, aliases = [])
                 const member = constants.get(index), offset = offsets.get(pointee + ":" + member);
                 require_address(offset !== undefined && args[member + 1], "physical structure member needs a constant index and byte offset");
                 if(offset) pointer = addAddress(pointer, c(offset), c(0));
+                matrix = pointee + ":" + member;
                 pointee = args[member + 1];
+            }
+            else if(op === SPV.TypeMatrix)
+            {
+                const stride = matrices.get(matrix), row = rowMajor.has(matrix);
+                require_address(stride && word(types.get(args[1])?.[1][1]), "matrix member needs a stride and 32-bit components");
+                // SPIR-V indexes column then row even for row-major memory.
+                pointer = elementAddress(pointer, index, row ? 4 : stride);
+                componentStride = row ? stride : 4;
+                pointee = args[1];
             }
             else
             {
                 require_address(op === SPV.TypeArray || op === SPV.TypeRuntimeArray || op === SPV.TypeVector,
                     "unsupported physical access chain pointee");
-                pointer = elementAddress(pointer, index, op === SPV.TypeVector && word(args[1]) ? 4 : strides.get(pointee));
+                pointer = elementAddress(pointer, index, op === SPV.TypeVector ? componentStride || scalarBytes(args[1]) : strides.get(pointee));
                 pointee = args[1];
             }
         }
         require_address(pointee === resultPointee, "address access chain result type does not match");
+        if(matrices.has(matrix)) matrixMembers.set(w[1], matrix);
+        if(componentStride && componentStride !== 4) vectorStrides.set(w[1], componentStride);
         emit(SPV.CopyObject, v2, w[1], pointer);
+    };
+    // Pointer values and vectors can straddle a low-word carry. Address
+    // each scalar separately, including the third word of packed vec3.
+    const vector = type => {
+        if(physicalTypes.has(type)) return [v2, u32, 2];
+        const [op, args] = types.get(type) || [];
+        return op === SPV.TypeVector && scalarBytes(args[1]) && args[2] >= 2 && args[2] <= 4 ? args : null;
+    };
+    const component = (pointer, i, stride) => i ? addAddress(pointer, c(stride * i), c(0)) : pointer;
+    const matrixLayout = (type, pointer) => {
+        const [, column, count] = types.get(type)[1];
+        const member = matrixMembers.get(pointer), stride = matrices.get(member);
+        require_address(stride && vector(column), "physical matrix needs a stride and 32-bit components");
+        return { column, count, columnStride: rowMajor.has(member) ? 4 : stride, rowStride: rowMajor.has(member) ? stride : 4 };
+    };
+    // Physical storage is word-addressed. Derive the bit position from
+    // the low two address bits, including for tightly packed three-lane vectors.
+    const laneShift = pointer => binary(SPV.ShiftLeftLogical,
+        binary(SPV.BitwiseAnd, result(SPV.CompositeExtract, u32, pointer, 0), c(3)), c(3));
+    const packedAtomic = (op, pointer, value) => {
+        if(!atomics.has(op)) atomics.set(op, { op, control: [c(1), c(0)], fn: id() });
+        return result(SPV.FunctionCall, u32, atomics.get(op).fn, pointer, value);
+    };
+    let half;
+    const halfTypes = () => {
+        if(!half)
+        {
+            const f32 = findType(SPV.TypeFloat, 32) || id();
+            const pair = findType(SPV.TypeVector, f32, 2) || id();
+            const glsl = ops.find(([op, w]) => op === SPV.ExtInstImport &&
+                new TextDecoder().decode(new Uint32Array(w.slice(1)).buffer).split("\0")[0] === "GLSL.std.450")?.[1][0];
+            half = { f32, pair, glsl: glsl || id(), imported: !!glsl };
+        }
+        return half;
+    };
+    const readScalar = (type, pointer, load) => {
+        const bits = result(SPV.FunctionCall, u32, load, pointer);
+        if(word(type)) return type === u32 ? bits : result(SPV.Bitcast, type, bits);
+        require_address(load === loads && scalarBytes(type), "unsupported packed physical load");
+        const lane = binary(SPV.ShiftRightLogical, bits, laneShift(pointer));
+        if(types.get(type)[0] === SPV.TypeInt) return result(SPV.UConvert, type, lane);
+        const { f32, pair, glsl } = halfTypes();
+        const unpacked = result(SPV.ExtInst, pair, glsl, 62, lane); // UnpackHalf2x16
+        return result(SPV.FConvert, type, result(SPV.CompositeExtract, f32, unpacked, 0));
+    };
+    const writeScalar = (type, pointer, store, value) => {
+        if(word(type)) return emit(SPV.FunctionCall, voidType, id(), store, pointer, unsigned(value, type));
+        const width = scalarBytes(type);
+        require_address(store === stores && width, "unsupported packed physical store");
+        let bits;
+        if(types.get(type)[0] === SPV.TypeInt) bits = result(SPV.UConvert, u32, value);
+        else
+        {
+            const { f32, pair, glsl } = halfTypes();
+            const f = result(SPV.FConvert, f32, value);
+            bits = result(SPV.ExtInst, u32, glsl, 58, result(SPV.CompositeConstruct, pair, f, f)); // PackHalf2x16
+        }
+        // Atomic masks keep disjoint writes to adjacent bytes independent.
+        const shift = laneShift(pointer), mask = c(width === 1 ? 255 : 65535);
+        packedAtomic(SPV.AtomicAnd, pointer, result(SPV.Not, u32, binary(SPV.ShiftLeftLogical, mask, shift)));
+        packedAtomic(SPV.AtomicOr, pointer, binary(SPV.ShiftLeftLogical, binary(SPV.BitwiseAnd, bits, mask), shift));
+    };
+    const alignment = type => scalarBytes(type) || scalarBytes(vector(type)?.[1]) ||
+        (types.get(type)?.[0] === SPV.TypeMatrix ? 4 : Infinity);
+    const readValue = (type, dest, pointer, load, stride = vectorStrides.get(pointer)) => {
+        if(types.get(type)?.[0] === SPV.TypeMatrix)
+        {
+            const { column, count, columnStride, rowStride } = matrixLayout(type, pointer);
+            const columns = Array.from({ length: count }, (_, i) => {
+                const value = id();
+                readValue(column, value, component(pointer, i, columnStride), load, rowStride);
+                return value;
+            });
+            emit(SPV.CompositeConstruct, type, dest, ...columns);
+            return;
+        }
+        const lanes = vector(type);
+        if(lanes)
+        {
+            const [target, scalar, count] = lanes;
+            const values = Array.from({ length: count }, (_, i) => {
+                return readScalar(scalar, component(pointer, i, stride || scalarBytes(scalar)), load);
+            });
+            emit(SPV.CompositeConstruct, target, dest, ...values);
+        }
+        else if(type === u32) emit(SPV.FunctionCall, u32, dest, load, pointer);
+        else emit(SPV.CopyObject, type, dest, readScalar(type, pointer, load));
+    };
+    const writeValue = (pointer, value, store, type = valueTypes.get(value), stride = vectorStrides.get(pointer)) => {
+        if(types.get(type)?.[0] === SPV.TypeMatrix)
+        {
+            const { column, count, columnStride, rowStride } = matrixLayout(type, pointer);
+            for(let i = 0; i < count; i++)
+            {
+                const part = result(SPV.CompositeExtract, column, value, i);
+                writeValue(component(pointer, i, columnStride), part, store, column, rowStride);
+            }
+            return;
+        }
+        const lanes = vector(type);
+        if(lanes)
+        {
+            const [, scalar, count] = lanes;
+            for(let i = 0; i < count; i++)
+            {
+                const lane = result(SPV.CompositeExtract, scalar, value, i);
+                writeScalar(scalar, component(pointer, i, stride || scalarBytes(scalar)), store, lane);
+            }
+        }
+        else writeScalar(type, pointer, store, value);
     };
     const physical_type = type => physicalTypes.has(type) ? v2 : type;
     const function_type = (...args) => ops.find(([op, w]) => op === SPV.TypeFunction && w.length === args.length + 1 &&
         args.every((type, i) => physical_type(w[i + 1]) === type))?.[1][0];
     const existingLoad = function_type(u32, v2), existingStore = function_type(voidType, v2, u32);
     const loadType = existingLoad || id(), storeType = existingStore || id();
+    // SPIR-V integer exchange and binary read-modify-write operations
+    // must be issued directly at the selected physical storage word.
+    const atomics = new Map();
+    const existingAtomic = function_type(u32, v2, u32), atomicType = existingAtomic || id();
+    const existingCas = function_type(u32, v2, u32, u32), casType = existingCas || id();
+    const asCell = value => cell === u32 ? value : result(SPV.Bitcast, cell, value);
+    const asBits = value => unsigned(value, cell);
     let annotated = false, declaration_at = -1;
     inFunction = false;
     for(const [op, w] of ops)
@@ -307,21 +555,24 @@ export function lower_address_module(bytes, descriptor_set, aliases = [])
         if(declaration_at < 0 && op === SPV.Function)
         {
             if(!bool) emit(SPV.TypeBool, boolType);
-            emit(SPV.TypeRuntimeArray, array, u32);
+            emit(SPV.TypeRuntimeArray, array, cell);
             emit(SPV.TypeStruct, block, array);
             emit(SPV.TypePointer, blockPtr, 12, block);
-            if(!existingPtr) emit(SPV.TypePointer, wordPtr, 12, u32);
+            if(!existingPtr) emit(SPV.TypePointer, wordPtr, 12, cell);
             if(!existingLoad) emit(SPV.TypeFunction, loadType, u32, v2);
             if(!existingStore) emit(SPV.TypeFunction, storeType, voidType, v2, u32);
             declaration_at = out.length;
             for(const g of globals) emit(SPV.Variable, blockPtr, g, 12);
         }
+        if(op === SPV.MemberDecorate && [4, 5, 7].includes(w[2]) && !liveBlocks.has(w[0])) continue;
+        if(op === SPV.Decorate && w[1] === 2 && !liveBlocks.has(w[0]) &&
+            [...matrices.keys()].some(key => key.startsWith(w[0] + ":"))) continue;
         if(op === SPV.Capability && w[0] === 5347) continue;
         if(op === SPV.Extension && new TextDecoder().decode(new Uint32Array(w).buffer).split("\0")[0] === "SPV_KHR_physical_storage_buffer") continue;
         if(op === SPV.TypeInt && w[0] === u32 || op === SPV.TypeVector && w[0] === v2) continue;
         if(physicalTypes.has(w[0]) && [SPV.TypePointer, SPV.TypeForwardPointer, SPV.Name, SPV.Decorate].includes(op)) continue;
         if(aliasRoots.has(w[0]) && (op === SPV.Name || op === SPV.Decorate) || op === SPV.Variable && aliasRoots.has(w[1])) continue;
-        if(op === SPV.Decorate && address(w[0]) && [19, 20, 5355, 5356].includes(w[1])) continue;
+        if(op === SPV.Decorate && (w[1] === 5355 || w[1] === 5356 || address(w[0]) && [19, 20].includes(w[1]))) continue;
         if(op === SPV.MemoryModel) { emit(op, 0, w[1]); continue; }
         if(aliasRoots.size && (op === SPV.ControlBarrier || op === SPV.MemoryBarrier))
         {
@@ -355,11 +606,10 @@ export function lower_address_module(bytes, descriptor_set, aliases = [])
         }
         if(op === SPV.Load && aliasPointers.has(w[2]))
         {
-            require_address(!aliasRoots.has(w[2]) && word(w[0]) && (w.length === 3 || w.length === 5 && w[3] === 2 && w[4] >= 4),
-                "expected a scalar load from the aliased storage buffer");
+            require_address(!aliasRoots.has(w[2]) && (word(w[0]) || vector(w[0]) || types.get(w[0])?.[0] === SPV.TypeMatrix) && (w.length === 3 || w.length === 5 && w[3] === 2 && w[4] >= 4),
+                "expected an aligned word or vector load from the aliased buffer");
             const { load } = aliasPointers.get(w[2]);
-            if(w[0] === u32) emit(SPV.FunctionCall, u32, w[1], load, w[2]);
-            else emit(SPV.Bitcast, w[0], w[1], result(SPV.FunctionCall, u32, load, w[2]));
+            readValue(w[0], w[1], w[2], load);
             continue;
         }
         if(op === SPV.Store && aliasPointers.has(w[0]))
@@ -367,20 +617,50 @@ export function lower_address_module(bytes, descriptor_set, aliases = [])
             require_address(!aliasRoots.has(w[0]) && (w.length === 2 || w.length === 4 && w[2] === 2 && w[3] >= 4),
                 "expected a scalar store to the aliased storage buffer");
             const { store } = aliasPointers.get(w[0]);
-            emit(SPV.FunctionCall, voidType, id(), store, w[0], unsigned(w[1], valueTypes.get(w[1])));
+            writeValue(w[0], w[1], store);
+            continue;
+        }
+        if(op === SPV.AtomicLoad && address(w[2]) || op === SPV.AtomicStore && address(w[0]))
+        {
+            const store = op === SPV.AtomicStore;
+            const pointer = w[store ? 0 : 2], type = physicalTypes.get(valueTypes.get(pointer));
+            const control = store ? w.slice(1, 3) : w.slice(3);
+            require_address(w.length === (store ? 4 : 5) && word(type) && types.get(type)?.[0] === SPV.TypeInt &&
+                type === (store ? valueTypes.get(w[3]) : w[0]) && control.every(x => constants.has(x)),
+                "expected a 32-bit physical atomic access with constant scope and semantics");
+            const key = [op, ...control].join(":");
+            if(!atomics.has(key)) atomics.set(key, { op, control, store, fn: id() });
+            const fn = atomics.get(key).fn;
+            if(store) writeValue(pointer, w[3], fn);
+            else readValue(type, w[1], pointer, fn);
+            continue;
+        }
+        if((op === 229 || op === 230 || op >= 234 && op <= 242) && address(w[2]))
+        {
+            const cas = op === 230;
+            require_address(w.length === (cas ? 8 : 6) && word(w[0]) && types.get(w[0])?.[0] === SPV.TypeInt &&
+                constants.has(w[3]) && constants.has(w[4]) && (!cas || constants.has(w[5])),
+                "expected a 32-bit integer physical atomic with constant scope and semantics");
+            require_address(!signedExtrema || op !== 237 && op !== 239, "mixed physical signed and unsigned extrema");
+            const control = w.slice(3, cas ? 6 : 5);
+            const key = [op, ...control].join(":");
+            if(!atomics.has(key)) atomics.set(key, { op, control, cas, fn: id() });
+            const args = w.slice(cas ? 6 : 5).map(value => unsigned(value, w[0]));
+            const dest = w[0] === u32 ? w[1] : id();
+            emit(SPV.FunctionCall, u32, dest, atomics.get(key).fn, w[2], ...args);
+            if(dest !== w[1]) emit(SPV.Bitcast, w[0], w[1], dest);
             continue;
         }
         if(op === SPV.Load && address(w[2]))
         {
-            require_address(word(w[0]) && w.length === 5 && w[3] === 2 && w[4] >= 4, "expected aligned physical 32-bit load");
-            if(w[0] === u32) emit(SPV.FunctionCall, u32, w[1], loads, w[2]);
-            else emit(SPV.Bitcast, w[0], w[1], result(SPV.FunctionCall, u32, loads, w[2]));
+            require_address(w.length === 5 && w[3] === 2 && w[4] >= alignment(w[0]), "expected aligned physical load");
+            readValue(w[0], w[1], w[2], loads);
             continue;
         }
         if(op === SPV.Store && address(w[0]))
         {
-            require_address(w.length === 4 && w[2] === 2 && w[3] >= 4, "expected aligned physical 32-bit store");
-            emit(SPV.FunctionCall, voidType, id(), stores, w[0], unsigned(w[1], valueTypes.get(w[1])));
+            require_address(w.length === 4 && w[2] === 2 && w[3] >= alignment(valueTypes.get(w[1])), "expected aligned physical store");
+            writeValue(w[0], w[1], stores);
             continue;
         }
         if(op === SPV.CopyMemory && (address(w[0]) || address(w[1])))
@@ -440,12 +720,15 @@ export function lower_address_module(bytes, descriptor_set, aliases = [])
         if(op === SPV.FunctionEnd) inFunction = false;
         emit(op, ...w);
     }
-    for(const store of [false, true])
+    for(const { fn, store, op, control, cas } of [{ fn: loads }, { fn: stores, store: true }, ...atomics.values()])
     {
-        emit(SPV.Function, store ? voidType : u32, store ? stores : loads, 0, store ? storeType : loadType);
-        const address = id(), val = store ? id() : 0;
+        const load = !op || op === SPV.AtomicLoad;
+        emit(SPV.Function, store ? voidType : u32, fn, 0, store ? storeType : cas ? casType : load ? loadType : atomicType);
+        const address = id(), val = store || !load ? id() : 0;
         emit(SPV.FunctionParameter, v2, address);
-        if(store) emit(SPV.FunctionParameter, u32, val);
+        if(val) emit(SPV.FunctionParameter, u32, val);
+        const comparator = cas ? id() : 0;
+        if(cas) emit(SPV.FunctionParameter, u32, comparator);
         emit(SPV.Label, id());
         const low = id(), high = id(), borrow = id(), carry = id(), tag = id(), slot = id(), relative = id(), index = id();
         emit(SPV.CompositeExtract, u32, low, address, 0);
@@ -464,8 +747,12 @@ export function lower_address_module(bytes, descriptor_set, aliases = [])
             emit(SPV.Label, label);
             const ptr = id();
             emit(SPV.AccessChain, wordPtr, ptr, globals[i], c(0), index);
-            if(store) { emit(SPV.Store, ptr, val); emit(SPV.Return); }
-            else { const result = id(); emit(SPV.Load, u32, result, ptr); emit(SPV.ReturnValue, result); }
+            if(op === SPV.AtomicStore) { emit(op, ptr, ...control, asCell(val)); emit(SPV.Return); }
+            else if(op === SPV.AtomicLoad) emit(SPV.ReturnValue, asBits(result(op, cell, ptr, ...control)));
+            else if(store) { emit(SPV.Store, ptr, asCell(val)); emit(SPV.Return); }
+            else if(op) emit(SPV.ReturnValue, asBits(result(op, cell, ptr, ...control,
+                asCell(val), ...(cas ? [asCell(comparator)] : []))));
+            else emit(SPV.ReturnValue, asBits(result(SPV.Load, cell, ptr)));
         }
         emit(SPV.Label, end);
         if(store) emit(SPV.Return); else emit(SPV.ReturnValue, c(0));
@@ -494,8 +781,8 @@ export function lower_address_module(bytes, descriptor_set, aliases = [])
             const offset = binary(SPV.IAdd, low, c(alias.offset));
             const index = binary(SPV.ShiftRightLogical, offset, c(2));
             const ptr = result(SPV.AccessChain, wordPtr, globals[alias.slot], c(0), index);
-            if(store) { emit(SPV.Store, ptr, value); emit(SPV.Return); }
-            else emit(SPV.ReturnValue, result(SPV.Load, u32, ptr));
+            if(store) { emit(SPV.Store, ptr, asCell(value)); emit(SPV.Return); }
+            else emit(SPV.ReturnValue, asBits(result(SPV.Load, cell, ptr)));
             emit(SPV.Label, end);
             if(store) emit(SPV.Return); else emit(SPV.ReturnValue, c(0));
             emit(SPV.FunctionEnd);
@@ -503,8 +790,23 @@ export function lower_address_module(bytes, descriptor_set, aliases = [])
     }
     require_address(declaration_at >= 0, "missing shader function");
     const declarations = Array.from(literals, ([v, k]) => [4 << 16 | SPV.Constant, u32, k, v]).flat();
+    if(half)
+    {
+        const { f32, pair } = half;
+        if(!types.has(f32)) declarations.push(3 << 16 | SPV.TypeFloat, f32, 32);
+        if(!types.has(pair)) declarations.push(4 << 16 | SPV.TypeVector, pair, f32, 2);
+    }
+    if(atomics.size && !existingAtomic) declarations.push(5 << 16 | SPV.TypeFunction, atomicType, u32, v2, u32);
+    if(!existingCas && [...atomics.values()].some(a => a.cas))
+        declarations.push(6 << 16 | SPV.TypeFunction, casType, u32, v2, u32, u32);
     if(zeroAddress) declarations.push(5 << 16 | SPV.ConstantComposite, v2, zeroAddress, c(0), c(0));
     out.splice(declaration_at, 0, ...declarations);
+    if(half && !half.imported)
+    {
+        let at = 5;
+        while((out[at] & 65535) !== SPV.MemoryModel) at += out[at] >>> 16;
+        out.splice(at, 0, 6 << 16 | SPV.ExtInstImport, half.glsl, 0x4c534c47, 0x6474732e, 0x3035342e, 0);
+    }
     out[3] = bound;
     return new Uint8Array(new Uint32Array(out).buffer);
 }

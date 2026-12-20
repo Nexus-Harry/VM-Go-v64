@@ -122,6 +122,10 @@ def format_tables(source):
                 bit = bits[index]
                 guard = re.search(r"ifdef::([^\[]+)\[", cell)
                 conditions = [guard[1]] if guard else []
+                # The column has unconditional symbols, but the bit itself
+                # is guarded in formats.adoc and defined only by this extension.
+                if bit == "VK_FORMAT_FEATURE_2_COPY_IMAGE_INDIRECT_DST_BIT_KHR":
+                    conditions.append("VK_KHR_copy_memory_indirect")
                 if marker[0] != "{sym1}":
                     for note in notes:
                         if marker[0] in note[1]:
@@ -319,7 +323,7 @@ def main():
         version = format_versions[name]
         key = f"format/{name}/{field}/{bit}"
         value = bool(model["formats"][name][field] & values[bit])
-        rule = {"class": "core" if symbol == "{sym1}" else "conditional",
+        rule = {"class": "core" if symbol == "{sym1}" and not guards else "conditional",
                 "table": anchor, "symbol": symbol, "if": guards}
         row(key, "format", version, link, [rule], value, [DEVICE + "venus_device_info.js#format_properties"])
         if bit == "VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT" and anchor != "formats-requiring-sampler-ycbcr-conversion":
