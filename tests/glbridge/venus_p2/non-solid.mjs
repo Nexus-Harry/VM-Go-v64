@@ -31,7 +31,7 @@ void main() { color = vec4(float(red) / 255., green, 80. / 255., 1.); }`;
     try {
         const batch = new GXWriter(VX_MAGIC);
         const json = value => new TextEncoder().encode(JSON.stringify(value));
-        for (const [id, words] of modules) batch.command(VX.SHADER_CREATE, [id, words.byteLength],
+        for(const [id, words] of modules) batch.command(VX.SHADER_CREATE, [id, words.byteLength],
             new Uint8Array(words.buffer, words.byteOffset, words.byteLength));
         const texture = 6, view = 7;
         const color = 11, positions = 16, index16 = 17, index32 = 18;
@@ -39,7 +39,7 @@ void main() { color = vec4(float(red) / 255., green, 80. / 255., 1.); }`;
         const positionData = new Float32Array([9, 9, -2, 0, 0.5, -0.8, 0.5, 0.8]);
         const index16Data = new Uint16Array([909, 134, 77, 21, 22, 23, 62, 0]);
         const index32Data = new Uint32Array([100000, 100001, 131103, 131104, 131105]);
-        for (const [id, data] of [[color, colorData], [positions, positionData], [index16, index16Data], [index32, index32Data]]) {
+        for(const [id, data] of [[color, colorData], [positions, positionData], [index16, index16Data], [index32, index32Data]]) {
             batch.command(VX.MEMORY_CREATE, [id, data.byteLength, 0]);
             batch.command(VX.MEMORY_WRITE, [id, 0, 0, data.byteLength], new Uint8Array(data.buffer));
         }
@@ -53,7 +53,7 @@ void main() { color = vec4(float(red) / 255., green, 80. / 255., 1.); }`;
             { pipeline: 19, readback: 20, polygon: 1, cull: 0, index: { id: index16, type: 0, offset: 2, size: 12, first: 2, base: -21 } },
             { pipeline: 21, readback: 22, polygon: 2, cull: 0, index: { id: index32, type: 1, offset: 4, size: 16, first: 1, base: -131103 } },
         ];
-        for (const { pipeline, readback, polygon, cull, robust, index, nullDescriptors } of draws) {
+        for(const { pipeline, readback, polygon, cull, robust, index, nullDescriptors } of draws) {
             const uniform = !robust && !index;
             batch.command(VX.PIPELINE_CREATE, [pipeline], json({ kind: "graphics", experimental_non_solid: true,
                 stages: [{ shader: index ? 15 : robust ? 13 : 1, stage: 1, entry: "main", constants: {} },
@@ -69,8 +69,8 @@ void main() { color = vec4(float(red) / 255., green, 80. / 255., 1.); }`;
             batch.command(VX.MEMORY_CREATE, [readback, size, 0]);
             batch.command(VX.BEGIN_PASS, [], json({ colors: [{ view, load: 1, store: 0, clear: [0, 0, 0, 0] }], width, height }));
             batch.command(VX.BIND_PIPELINE, [pipeline]);
-            if (uniform) batch.command(VX.SET_BIND_GROUP, [0, 1, 0, 0, 6, color, 0, 0, 0, colorData.byteLength]);
-            if (index) {
+            if(uniform) batch.command(VX.SET_BIND_GROUP, [0, 1, 0, 0, 6, color, 0, 0, 0, colorData.byteLength]);
+            if(index) {
                 batch.command(VX.SET_VERTEX_BUFFER, [0, positions, 8, 0, positionData.byteLength - 8, 0]);
                 batch.command(VX.SET_INDEX_BUFFER, [index.id, index.offset, 0, index.size, 0, index.type]);
                 batch.command(VX.DRAW_INDEXED, [3, 1, index.first, index.base, 7]);
@@ -86,18 +86,18 @@ void main() { color = vec4(float(red) / 255., green, 80. / 255., 1.); }`;
         }) && !vx.errors && !vx.warnings.length &&
             vx.stats.nonSolidDraws === draws.length && vx.stats.indexedCaptureDraws === 2, "Non-solid draw: " + vx.warnings.join(" "));
         const coverage = [], clippedEdge = [], drawPixels = [];
-        for (const [i, { readback }] of draws.entries()) {
+        for(const [i, { readback }] of draws.entries()) {
             const pixels = await readBytes(device, vx.memory(readback).buffer, size);
             const written = [];
-            for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+            for(let y = 0; y < height; y++) for(let x = 0; x < width; x++) {
                 const offset = (y * width + x) * 4;
-                if (pixels[offset + 3] === 0) continue;
+                if(pixels[offset + 3] === 0) continue;
                 check(pixels[offset] === 200 && pixels[offset + 2] === 80 && pixels[offset + 3] === 255,
                     `Incorrect flat output in draw ${i} at ${x},${y}: ${pixels.subarray(offset, offset + 4)}`);
-                if (i === 0 && y === 8 && x < 4) clippedEdge.push([x, pixels[offset + 1]]);
+                if(i === 0 && y === 8 && x < 4) clippedEdge.push([x, pixels[offset + 1]]);
                 written.push([x, y, pixels[offset + 1]]);
             }
-            if (i === 0) check(pixels[(8 * width + 7) * 4 + 3] === 0, "Wireframe filled its interior");
+            if(i === 0) check(pixels[(8 * width + 7) * 4 + 3] === 0, "Wireframe filled its interior");
             coverage.push(written.length);
             drawPixels.push(written);
         }

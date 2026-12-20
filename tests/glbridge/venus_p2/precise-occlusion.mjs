@@ -32,7 +32,7 @@ export async function preciseOcclusion({ device, readBytes, check }) {
     const toWords = value => new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
     const depthFormat = 126, colorFormat = 37;
     try {
-        for (const sampleCount of [1, 4]) {
+        for(const sampleCount of [1, 4]) {
             let id = sampleCount * 100;
             const w = new GXWriter(VX_MAGIC);
             const shaders = words.map(code => {
@@ -102,7 +102,7 @@ export async function preciseOcclusion({ device, readBytes, check }) {
                 // Two large overlapping draws trigger a split and reduction
                 // inside one logical query, independently of query boundaries.
                 query(7, () => { draw(8, 4, 1, 1, 2, normal, 60); draw(8, 4, 1, 1, 2, normal, 60); });
-                if (sampleCount === 4) query(8, () => draw(5, 1, 3, 5, 0, masked));
+                if(sampleCount === 4) query(8, () => draw(5, 1, 3, 5, 0, masked));
                 draw(9, 7, 1, 1, 2);
                 w.command(VX.END_PASS, []);
                 const dst = precise ? preciseColor : nativeColor;

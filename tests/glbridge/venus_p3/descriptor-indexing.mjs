@@ -41,7 +41,7 @@ void main() {
         stream.command(VX.MEMORY_CREATE, [13, 16, 0]);
         stream.command(VX.MEMORY_WRITE, [13, 0, 0, 16], new Uint8Array(storageTexels.buffer));
         stream.command(VX.MEMORY_CREATE, [14, 16, 0]);
-        for (let i = 0; i < 2; i++) {
+        for(let i = 0; i < 2; i++) {
             stream.command(VX.TEXTURE_CREATE, [3 + i, 37, 1, 2, 1, 1, 1, 1, 1, 6, 0]);
             stream.command(VX.COPY_BUFFER_IMAGE, [1, 1, i * 8, 0, 0, 0, 3 + i, 1, 0, 0, 1, 0, 0, 0, 2, 1, 1]);
             stream.command(VX.VIEW_CREATE, [5 + i, 3 + i, 1, 37, 1, 0, 1, 0, 1, 0, 0, 0, 0]);
@@ -53,7 +53,7 @@ void main() {
             stream.command(VX.VIEW_CREATE, [23 + i, 21 + i, 1, 98, 1, 0, 1, 0, 1, 0, 0, 0, 0]);
         }
         const uniforms = [];
-        for (let i = 0; i < 18; i++) {
+        for(let i = 0; i < 18; i++) {
             const id = 100 + i;
             stream.command(VX.MEMORY_CREATE, [id, 16, 0]);
             const bias = new Uint32Array([100 + i * 400, 0, 0, 0]);
@@ -80,7 +80,7 @@ void main() {
             ...uniforms,
         ]);
         stream.command(VX.DISPATCH, [4, 1, 1]);
-        for (let i = 0; i < 2; i++) {
+        for(let i = 0; i < 2; i++) {
             stream.command(VX.COPY_BUFFER_IMAGE, [0, 14, i * 8, 0, 0, 0, 21 + i, 1, 0, 0, 1, 0, 0, 0, 2, 1, 1]);
         }
         await vx.submit(stream.finish(), { writeResponse() {} });
@@ -143,7 +143,7 @@ void main() {
         const size = count * passes * 4, stride = device.limits.minStorageBufferOffsetAlignment;
         stream.command(VX.MEMORY_CREATE, [1, count * stride, 0]);
         stream.command(VX.MEMORY_CREATE, [2, size, 0]);
-        for (let i = 0; i < count; i++) {
+        for(let i = 0; i < count; i++) {
             const data = Uint32Array.of(i, 7 + i * 13, 11 + i * 17, 23, 29);
             stream.command(VX.MEMORY_WRITE, [1, i * stride, 0, data.byteLength], new Uint8Array(data.buffer));
         }
@@ -153,9 +153,9 @@ void main() {
             texel_buffers: texel,
         })));
         stream.command(VX.BIND_PIPELINE, [4]);
-        for (let pass = 0; pass < passes; pass++) {
+        for(let pass = 0; pass < passes; pass++) {
             const descriptors = [];
-            for (let i = 0; i < count; i++) {
+            for(let i = 0; i < count; i++) {
                 const range = descriptorWords(i, pass) * 4;
                 const offset = alias && pass === 0 && i === count - 1 ? 0 : i * stride;
                 descriptors.push(binding, i, texel ? 4 : 7, 1, texel ? 98 : 0, offset, 0, range);
@@ -169,15 +169,15 @@ void main() {
         const actual = new Uint32Array((await readBytes(device, vx.memory(2).buffer, size)).buffer);
         const expected = Array.from({ length: count * passes }, (_, row) => {
             const i = row % count, pass = Math.floor(row / count);
-            if (alias && i === count - 1) return 0;
-            if (alias && i === 0) return pass === 0 ? 2000 : 1101 + (count - 1) * 10;
-            if (writable) return i + pass * 100 + (runtime ? (descriptorWords(i, pass) - 1) * 1000 : 0);
+            if(alias && i === count - 1) return 0;
+            if(alias && i === 0) return pass === 0 ? 2000 : 1101 + (count - 1) * 10;
+            if(writable) return i + pass * 100 + (runtime ? (descriptorWords(i, pass) - 1) * 1000 : 0);
             return (texel ? (3 + (i & 1)) * 1000 : 0) + (pass === 0 ? 7 + i * 13 : pass === 1 ? 11 + i * 17 : 0);
         });
         check(actual.join() === expected.join(), "storage descriptor bank readback: " + actual);
-        if (writable) {
+        if(writable) {
             const input = new Uint32Array((await readBytes(device, vx.memory(1).buffer, count * stride)).buffer);
-            for (let i = 0; i < count; i++) {
+            for(let i = 0; i < count; i++) {
                 const row = input.subarray(i * stride / 4, i * stride / 4 + 5);
                 const header = alias && i === 0 ? 202 : alias && i === count - 1 ? i + 1 : i + 201;
                 check(row.join() === [header, 7 + i * 13, 11 + i * 17, 23, 29].join(), "descriptor writeback: " + row);
@@ -189,7 +189,7 @@ void main() {
         const hostStorage = [...pipeline.groups.values()].flatMap(slots => [...slots.values()])
             .filter(kind => kind === "storage" || kind === "storage-rw").length;
         check(banked > 0 && hostStorage <= limit, "invalid storage descriptor mapping " + banked + "/" + hostStorage);
-        if (alias) check(original.nullVariants.size === 2, "changing only the alias relation must select another pipeline");
+        if(alias) check(original.nullVariants.size === 2, "changing only the alias relation must select another pipeline");
         return { hostStorageLimit: limit, storageDescriptors: count + 1, binding, banked, verifiedWords: actual.length,
             writtenDescriptors: writable ? count : 0, rangeVariants: original.nullVariants?.size || 0 };
     } finally {
@@ -208,15 +208,15 @@ async function mixedAliases({ device, check, readBytes }, pressure, stage = "com
     let bits = "layout(set=0,binding=0,std430) buffer Bits { uint bits[]; } b;";
     let lengthCheck = "&& b.bits.length() == 1";
     let update = "b.bits[0] += 0x00800000u;";
-    if (uniform) {
+    if(uniform) {
         bits = "struct Header { uint bits; uint extra; };\nlayout(set=0,binding=0,std140) uniform Bits { Header header; } b;";
         lengthCheck = "";
         update = "Header view = b.header; a.overlap[0] = uintBitsToFloat(view.bits + view.extra + 0x00800000u);";
-    } else if (texelWrite) {
+    } else if(texelWrite) {
         bits = "layout(set=0,binding=0,r32ui) uniform uimageBuffer b;";
         lengthCheck = "&& imageSize(b) == 1";
         update = "imageAtomicAdd(b, 0, 0x00800000u);";
-    } else if (texel) {
+    } else if(texel) {
         bits = "layout(set=0,binding=0) uniform usamplerBuffer b;";
         lengthCheck = "&& textureSize(b) == 1";
         update = "a.overlap[0] = uintBitsToFloat(texelFetch(b, 0).x + 0x00800000u);";
@@ -238,7 +238,7 @@ void main() {
     ${fragment ? "color = uint(a.overlap[0]);" : ""}
     ${image ? "imageStore(outputImage, ivec2(0), uvec4(uint(a.overlap[0])));" : ""}
 }` }];
-    if (fragment) shaders.push({ stage: STAGE.vertex, source: `#version 450
+    if(fragment) shaders.push({ stage: STAGE.vertex, source: `#version 450
 void main() {
     vec2 positions[3] = vec2[](vec2(-1,-1),vec2(3,-1),vec2(-1,3));
     gl_Position = vec4(positions[gl_VertexIndex],0,1);
@@ -256,18 +256,18 @@ void main() {
         const bitsType = uniform ? 6 : texelWrite ? 5 : texel ? 4 : 7;
         const descriptors = [0, 0, bitsType, 1, texel ? 98 : 0, stride, 0, uniform ? 16 : 4,
             1, 0, 7, 1, 0, 0, 0, stride + 8];
-        for (const i of extras) descriptors.push(i, 0, 7, 1, 0, i * stride, 0, 4);
-        if (texelWrite) descriptors.push(count, 0, 7, 1, 0, 0, 0, count * stride);
-        if (fragment || image) {
+        for(const i of extras) descriptors.push(i, 0, 7, 1, 0, i * stride, 0, 4);
+        if(texelWrite) descriptors.push(count, 0, 7, 1, 0, 0, 0, count * stride);
+        if(fragment || image) {
             stream.command(VX.TEXTURE_CREATE, [5, 98, 1, 1, 1, 1, 1, 1, 1, fragment ? 17 : 9, 0]);
             stream.command(VX.VIEW_CREATE, [6, 5, 1, 98, 1, 0, 1, 0, 1, 0, 0, 0, 0]);
             stream.command(VX.MEMORY_CREATE, [7, 4, 0]);
-            if (image) descriptors.push(count, 0, 3, 6, 0, 0, 0, 0);
+            if(image) descriptors.push(count, 0, 3, 6, 0, 0, 0, 0);
         }
         modules.forEach(({ words }, i) => stream.command(VX.SHADER_CREATE, [2 + 2 * i, words.byteLength],
             new Uint8Array(words.buffer, words.byteOffset, words.byteLength)));
         const stages = [{ shader: 2, stage: fragment ? 16 : 32, entry: "main", constants: {} }];
-        if (fragment) stages.push({ shader: 4, stage: 1, entry: "main", constants: {} });
+        if(fragment) stages.push({ shader: 4, stage: 1, entry: "main", constants: {} });
         stream.command(VX.PIPELINE_CREATE, [3], json(fragment ? { kind: "graphics", stages, set_count: 1, push_size: hasPush ? 4 : 0,
             topology: 3, buffers: [], attributes: [], front: 0, cull: 0, samples: 1, sample_mask: 0xffffffff,
             targets: [{ format: 98, blend: false, write_mask: 15 }], dynamic: [], depth_format: 0,
@@ -276,8 +276,8 @@ void main() {
         } : { kind: "compute", stages, set_count: 1, push_size: hasPush ? 4 : 0, texel_buffers: texel }));
         stream.command(VX.BIND_PIPELINE, [3]);
         stream.command(VX.SET_BIND_GROUP, [fragment ? 0 : 65536, descriptors.length / 8, ...descriptors]);
-        if (hasPush) stream.command(VX.SET_PUSH_CONSTANTS, [0, 4], new Uint8Array(Float32Array.of(1).buffer));
-        if (fragment) {
+        if(hasPush) stream.command(VX.SET_PUSH_CONSTANTS, [0, 4], new Uint8Array(Float32Array.of(1).buffer));
+        if(fragment) {
             stream.command(VX.BEGIN_PASS, [], json({ colors: [{ view: 6, load: 1, store: 0, clear: [0, 0, 0, 0] }], width: 1, height: 1 }));
             stream.command(VX.DRAW, [3, 1, 0, 0]);
             stream.command(VX.DRAW, [3, 1, 0, 0]);
@@ -286,7 +286,7 @@ void main() {
             stream.command(VX.DISPATCH, [1, 1, 1]);
             stream.command(VX.DISPATCH, [1, 1, 1]);
         }
-        if (fragment || image) stream.command(VX.COPY_BUFFER_IMAGE, [0, 7, 0, 0, 0, 0, 5, 1, 0, 0, 1, 0, 0, 0, 1, 1, 1]);
+        if(fragment || image) stream.command(VX.COPY_BUFFER_IMAGE, [0, 7, 0, 0, 0, 0, 5, 1, 0, 0, 1, 0, 0, 0, 1, 1, 1]);
         await vx.submit(stream.finish(), { writeResponse() {} });
         check(vx.errors === 0 && (fragment ? vx.stats.draws : vx.stats.dispatches) === 2 && !vx.warnings.length, vx.warnings.join("\n"));
         const bytes = await readBytes(device, vx.memory(1).buffer, count * stride);
@@ -295,12 +295,12 @@ void main() {
         const [pipeline] = vx.objects.get(3).nullVariants.values();
         const mapping = vx.descriptorMappings.get(pipeline.groups);
         check(observed.join() === "3,14", "typed overlapping storage: " + observed + " " + JSON.stringify(mapping?.members));
-        for (const i of extras) check(data.getUint32(i * stride, true) === 2 * i, "direct or banked write " + i);
+        for(const i of extras) check(data.getUint32(i * stride, true) === 2 * i, "direct or banked write " + i);
         check([...mapping.stages.values()][0].rawBank, "mixed typed alias did not share raw storage");
-        if (texelWrite) check(mapping.members.some(member => member.logicalSize === stride + 8),
+        if(texelWrite) check(mapping.members.some(member => member.logicalSize === stride + 8),
             "unused descriptor widened the writable union");
         const pixel = fragment || image ? new Uint32Array((await readBytes(device, vx.memory(7).buffer, 4)).buffer)[0] : undefined;
-        if (fragment || image) check(pixel === 14, "mixed alias shader output: " + pixel);
+        if(fragment || image) check(pixel === 14, "mixed alias shader output: " + pixel);
         return { hostStorageLimit: limit, descriptors: count, observed, overlapBytes: uniform ? 8 : 4,
             runtimeLengths: uniform ? [2] : [2, 1], pushBytes: hasPush ? 4 : 0,
             unusedOverlappingViewIgnored: texelWrite || undefined, pixel };
@@ -350,15 +350,15 @@ void main() {
         const descriptors = [];
         stream.command(VX.MEMORY_CREATE, [1, (width + Number(writable)) * stride, 0]);
         stream.command(VX.MEMORY_CREATE, [2, targetWidth * 4, 0]);
-        for (let i = 0; i < width; i++) {
+        for(let i = 0; i < width; i++) {
             stream.command(VX.MEMORY_WRITE, [1, i * stride, 0, 4], new Uint8Array(Uint32Array.of(i + 11).buffer));
             descriptors.push(127, i, 7, 1, 0, i * stride, 0, 8 + (2 + (i & 1)) * 8);
         }
-        if (writable && !sameBinding) {
-            if (!crossStage) stream.command(VX.MEMORY_WRITE, [1, width * stride, 0, 4], new Uint8Array(Uint32Array.of(23).buffer));
+        if(writable && !sameBinding) {
+            if(!crossStage) stream.command(VX.MEMORY_WRITE, [1, width * stride, 0, 4], new Uint8Array(Uint32Array.of(23).buffer));
             descriptors.push(126, 0, 7, 1, 0, crossStage ? 0 : width * stride, 0, 4);
         }
-        if (alias) descriptors.push(127, width, 7, 1, 0, 0, 0, 24);
+        if(alias) descriptors.push(127, width, 7, 1, 0, 0, 0, 24);
         shaders.forEach(({ words }, i) => stream.command(VX.SHADER_CREATE, [3 + i, words.byteLength],
             new Uint8Array(words.buffer, words.byteOffset, words.byteLength)));
         const pipelineDescription = { kind: "graphics",
@@ -372,7 +372,7 @@ void main() {
         stream.command(VX.PIPELINE_CREATE, [5], json(pipelineDescription));
         stream.command(VX.TEXTURE_CREATE, [6, format, 1, targetWidth, 1, 1, 1, 1, samples, 17, 0]);
         stream.command(VX.VIEW_CREATE, [7, 6, 1, format, 1, 0, 1, 0, 1, 0, 0, 0, 0]);
-        if (multisampled) {
+        if(multisampled) {
             stream.command(VX.TEXTURE_CREATE, [8, format, 1, targetWidth, 1, 1, 1, 1, 1, 19, 0]);
             stream.command(VX.VIEW_CREATE, [9, 8, 1, format, 1, 0, 1, 0, 1, 0, 0, 0, 0]);
             stream.command(VX.CLEAR_IMAGE, [8, 1, 0, 1, 0, 1, 0x3f800000, 0, 0x3f800000, 0x3f800000]);
@@ -380,7 +380,7 @@ void main() {
             stream.command(VX.QUERY_POOL_CREATE, [10, 0, count]);
             stream.command(VX.MEMORY_CREATE, [11, 8 * count, 0]);
         }
-        if (query === "native") {
+        if(query === "native") {
             const queryShaders = await compileSpirv([
                 { stage: STAGE.vertex, source: `#version 450
 void main() {
@@ -400,22 +400,22 @@ void main() { color = vec4(0); }` },
         }
         stream.command(VX.BIND_PIPELINE, [5]);
         stream.command(VX.SET_BIND_GROUP, [0, descriptors.length / 8, ...descriptors]);
-        if (writable) stream.command(VX.SET_PUSH_CONSTANTS, [0, 4], new Uint8Array(Uint32Array.of(7).buffer));
+        if(writable) stream.command(VX.SET_PUSH_CONSTANTS, [0, 4], new Uint8Array(Uint32Array.of(7).buffer));
         stream.command(VX.BEGIN_PASS, [], json({ colors: [{ view: 7, load: 1, store: multisampled ? 1 : 0,
             resolve: multisampled ? 9 : 0, clear: [0, 0, 0, 0] }], width: targetWidth, height: 1,
             render_area: [0, 0, width, 1], split_attachments: multisampled, occlusion: multisampled ? 10 : 0,
             precise_occlusion: preciseOcclusion }));
-        if (preciseOcclusion || activeNative) stream.command(VX.BEGIN_QUERY, [10, 0]);
+        if(preciseOcclusion || activeNative) stream.command(VX.BEGIN_QUERY, [10, 0]);
         stream.command(VX.DRAW, [3, 1, 0, 0]);
-        if (multisampled) stream.command(VX.SET_SCISSOR, [0, 0, secondWidth, 1]);
-        if (writable) stream.command(VX.DRAW, [3, 1, 0, 0]);
-        if (query === "native") {
+        if(multisampled) stream.command(VX.SET_SCISSOR, [0, 0, secondWidth, 1]);
+        if(writable) stream.command(VX.DRAW, [3, 1, 0, 0]);
+        if(query === "native") {
             stream.command(VX.BIND_PIPELINE, [14]);
             stream.command(VX.BEGIN_QUERY, [10, 0]);
             stream.command(VX.DRAW, [3, 1, 0, 0]);
         }
-        if (multisampled) stream.command(VX.END_QUERY, [10, 0, 11]);
-        if (activeNative) {
+        if(multisampled) stream.command(VX.END_QUERY, [10, 0, 11]);
+        if(activeNative) {
             stream.command(VX.BEGIN_QUERY, [10, 1]);
             stream.command(VX.END_QUERY, [10, 1, 11]);
         }
@@ -428,23 +428,23 @@ void main() { color = vec4(0); }` },
         const expected = Array.from({ length: width }, (_, i) => i + 11 + (2 + (i & 1)) * 1000 +
             (writable ? 37 + (i < secondWidth ? 100 : 0) : 0) + (alias && i === 0 ? 2165 : 0) + (crossStage ? 88 : 0));
         let visibleSamples;
-        if (multisampled) {
-            for (let i = 0; i < width; i++) expected[i] = 0x40000000 + (expected[i] & 63) + (expected[i] >>> 6) * 256;
-            if (query === "native") expected.push(0xffff00ff);
+        if(multisampled) {
+            for(let i = 0; i < width; i++) expected[i] = 0x40000000 + (expected[i] & 63) + (expected[i] >>> 6) * 256;
+            if(query === "native") expected.push(0xffff00ff);
             const result = await readBytes(device, vx.memory(11).buffer, activeNative ? 16 : 8);
             const samplesReadback = new DataView(result.buffer, result.byteOffset, result.byteLength);
             visibleSamples = Number(samplesReadback.getBigUint64(0, true));
             check(preciseOcclusion ? visibleSamples === width + secondWidth : visibleSamples > 0,
                 `${query} occlusion query after splitting the pass: ${visibleSamples}`);
-            if (activeNative) check(samplesReadback.getBigUint64(8, true) === 0n, "empty query inherited samples from an earlier query");
+            if(activeNative) check(samplesReadback.getBigUint64(8, true) === 0n, "empty query inherited samples from an earlier query");
         }
         check(pixels.join() === expected.join(), "fragment runtime descriptor lengths: " + pixels);
-        if (writable) {
+        if(writable) {
             const data = new Uint32Array((await readBytes(device, vx.memory(1).buffer, width * stride)).buffer);
-            for (let i = 0; i < width; i++)
+            for(let i = 0; i < width; i++)
                 check(data[i * stride / 4] === i + 111 + (i < secondWidth ? 100 : 0) + (alias && i === 0 ? 10 : 0), "fragment descriptor writeback at " + i);
         }
-        if (crossStage) {
+        if(crossStage) {
             const pipeline = vx.objects.get(5);
             check(pipeline.vertexReadBindings?.size, "vertex read did not use the ordered copy path");
             check(!sameBinding || vx.descriptorMappings.has(pipeline.groups), "shared binding did not get stage-specific host slots");
@@ -454,7 +454,7 @@ void main() { color = vec4(0); }` },
         const mapping = vx.descriptorMappings.get(pipeline.groups);
         const banked = mapping.members.filter(member => member.runtime).length;
         check(banked > 0, "fragment runtime descriptors did not use the bank");
-        if (writable) check(mapping.vertexBank?.buffer !== mapping.buffer && mapping.vertexBank?.members.some(member => member.push),
+        if(writable) check(mapping.vertexBank?.buffer !== mapping.buffer && mapping.vertexBank?.members.some(member => member.push),
             "the vertex and writable fragment bindings did not use distinct banks");
         return { hostStorageLimit: limit, storageDescriptors: width, banked, verifiedPixels: pixels.length,
             writtenDescriptors: writable ? width : 0, splitVertexBank: !!mapping.vertexBank,

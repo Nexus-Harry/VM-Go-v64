@@ -41,8 +41,8 @@ layout(set=0,binding=0) buffer Data { mat2 value; } data;
 void main() { data.value = inverse(data.value); }` }]);
     assert.ok(result.ok, result.log);
     const words = result.modules[0].words;
-    for (let i = 5; i < words.length; i += words[i] >>> 16) {
-        if ((words[i] & 0xffff) === 15) { // OpEntryPoint
+    for(let i = 5; i < words.length; i += words[i] >>> 16) {
+        if((words[i] & 0xffff) === 15) { // OpEntryPoint
             words[i + 3] = 0x316e7572; // run1
             break;
         }

@@ -70,7 +70,7 @@ test("robust direct draws rebase only out-of-range indices and copy complete ele
         copyBytes(...args) { calls.push(args); },
         encoder: () => ({ copyBufferToBuffer: (...args) => calls.push(args) }),
     });
-    for (const type of [0, 1]) {
+    for(const type of [0, 1]) {
         const width = type ? 4 : 2;
         const binding = { buffer: source, offset: 8, size: 4 * width + 1, type };
         assert.equal(vx.robustIndices(binding, 1, 3), binding);

@@ -47,7 +47,7 @@ void main() {
     const desc = { ...common, topology: 0, stages: [stage(1, 1), stage(2, 8), stage(3, 16)],
         experimental_geometry: true, experimental_viewports: regions };
     try {
-        for (const [i, spirv] of words.entries()) batch.command(VX.SHADER_CREATE, [i + 1, spirv.byteLength],
+        for(const [i, spirv] of words.entries()) batch.command(VX.SHADER_CREATE, [i + 1, spirv.byteLength],
             new Uint8Array(spirv.buffer, spirv.byteOffset, spirv.byteLength));
         batch.command(VX.PIPELINE_CREATE, [6], json(desc));
         batch.command(VX.PIPELINE_CREATE, [7], json({ ...common, topology: 3, stages: [stage(4, 1), stage(5, 16)] }));
@@ -70,10 +70,10 @@ void main() {
             "Multi-viewport draw: " + vx.warnings.join(" "));
         const pixels = await readBytes(device, vx.memory(10).buffer, width * height * 4);
         const coverage = [0, 0];
-        for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+        for(let y = 0; y < height; y++) for(let x = 0; x < width; x++) {
             const region = regions.findIndex(({ scissor: [sx, sy, sw, sh] }) => x >= sx && x < sx + sw && y >= sy && y < sy + sh);
             let expected = x === 0 && y === 0 ? [0, 255, 255, 255] : [0, 0, 0, 0];
-            if (region >= 0) {
+            if(region >= 0) {
                 coverage[region]++;
                 const [vx, , vw] = regions[region].viewport;
                 const overlay = x + 0.5 < vx + vw / 2;

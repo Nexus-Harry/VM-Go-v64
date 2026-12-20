@@ -36,10 +36,10 @@ void main() { color = tone; }`]];
     // Vulkan does not require debug names. The CTS strips them before use.
     const named = words[1];
     const stripped = Array.from(named.subarray(0, 5));
-    for (let i = 5; i < named.length;) {
+    for(let i = 5; i < named.length;) {
         const count = named[i] >>> 16, opcode = named[i] & 0xffff;
         check(count && i + count <= named.length, "Invalid geometry SPIR-V instruction");
-        if (opcode !== 5 && opcode !== 6) stripped.push(...named.subarray(i, i + count));
+        if(opcode !== 5 && opcode !== 6) stripped.push(...named.subarray(i, i + count));
         i += count;
     }
     check(stripped.length < named.length, "Expected a geometry shader with removable debug names");
@@ -49,7 +49,7 @@ void main() { color = tone; }`]];
     const batch = new GXWriter(VX_MAGIC);
     const json = value => new TextEncoder().encode(JSON.stringify(value));
     try {
-        for (const [i, spirv] of words.entries()) batch.command(VX.SHADER_CREATE, [i + 1, spirv.byteLength],
+        for(const [i, spirv] of words.entries()) batch.command(VX.SHADER_CREATE, [i + 1, spirv.byteLength],
             new Uint8Array(spirv.buffer, spirv.byteOffset, spirv.byteLength));
         batch.command(VX.PIPELINE_CREATE, [4], json({ kind: "graphics", experimental_geometry: true,
             stages: [1, 8, 16].map((stage, i) => ({ shader: i + 1, stage, entry: "main", constants: {} })),
@@ -73,7 +73,7 @@ void main() { color = tone; }`]];
         check(vx.objects.get(4).geometry.layout.primitive_id === true, "Missing geometry PrimitiveID output");
         const pixels = await readBytes(device, vx.memory(7).buffer, width * height * 4);
         const varying = [];
-        for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+        for(let y = 0; y < height; y++) for(let x = 0; x < width; x++) {
             const i = (y * width + x) * 4;
             const right = x >= 4;
             const expected = (x % 4 + 0.5) / 4 + (y + 0.5) / 2 < 1 ? 23 : 55;

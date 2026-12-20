@@ -43,7 +43,7 @@ void main() {
         const stride = device.limits.minStorageBufferOffsetAlignment;
         const descriptors = [];
         stream.command(VX.MEMORY_CREATE, [1, uniformViews.length * stride, 0]);
-        for (const [i, [binding, element, format, size, raw]] of uniformViews.entries()) {
+        for(const [i, [binding, element, format, size, raw]] of uniformViews.entries()) {
             const bytes = new Uint8Array((raw.length + 3) & ~3).fill(0xa5);
             bytes.set(raw);
             stream.command(VX.MEMORY_WRITE, [1, i * stride, 0, bytes.length], bytes);
@@ -77,7 +77,7 @@ void main() {
         const bytes = await readBytes(device, vx.memory(2).buffer, poison.length);
         const expectedStores = poison.slice();
         const store = new DataView(expectedStores.buffer);
-        for (let i = 0; i < 4; i++) {
+        for(let i = 0; i < 4; i++) {
             expectedStores.set([240 + i, 37 + i, 191 - i, 255], (i & 1) * stride + (1 + (i >> 1)) * 4);
             [-32768 + i, 32767 - i, -64 - i, 40 + i].forEach((channel, c) => {
                 store.setInt16(2 * stride + (i + 1) * 8 + c * 2, channel, true);

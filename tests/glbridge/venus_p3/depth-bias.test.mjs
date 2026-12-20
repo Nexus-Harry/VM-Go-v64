@@ -12,7 +12,7 @@ test("D24 bias uses the existing fragment position and preserves color, discard 
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const file = path.join(dir, "bias.wgsl");
     const bias = { depthBias: 4194304, depthBiasSlopeScale: 2, depthBiasClamp: -0.5 };
-    for (const source of [
+    for(const source of [
         "@fragment fn fs() {}",
         "@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f { if (p.x < 1.0) { discard; } return p; }",
     ]) {

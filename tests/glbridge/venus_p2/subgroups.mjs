@@ -13,7 +13,7 @@ export async function singletonBroadcast({ device, check, readBytes })
     {
         batch.command(VX.SHADER_CREATE, [1, bytes.length], bytes);
         const entries = [["main", 8], ["small", 3]];
-        for (const [index, [entry, size]] of entries.entries())
+        for(const [index, [entry, size]] of entries.entries())
         {
             const pipeline = 2 + index * 2, output = pipeline + 1, length = size * 16;
             batch.command(VX.PIPELINE_CREATE, [pipeline], new TextEncoder().encode(JSON.stringify({ kind: "compute",
@@ -27,7 +27,7 @@ export async function singletonBroadcast({ device, check, readBytes })
         await vx.submit(batch.finish(), { writeResponse() {} });
         check(vx.errors === 0 && vx.stats.dispatches === entries.length && !vx.warnings.length, vx.warnings.join(" "));
         const observed = {};
-        for (const [index, [entry, size]] of entries.entries())
+        for(const [index, [entry, size]] of entries.entries())
         {
             const data = await readBytes(device, vx.memory(3 + index * 2).buffer, size * 16);
             observed[entry] = Array.from(new Uint32Array(data.buffer));

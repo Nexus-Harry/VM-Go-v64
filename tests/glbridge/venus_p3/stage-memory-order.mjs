@@ -123,7 +123,7 @@ async function stageMemoryOrder({device, check, readBytes}, indexed = false, msa
         }));
         stream.command(VX.TEXTURE_CREATE, [6, 37, 1, 1, 1, 1, 1, 1, 1, 17, 0]);
         stream.command(VX.VIEW_CREATE, [7, 6, 1, 37, 1, 0, 1, 0, 1, 0, 0, 0, 0]);
-        if (msaa) {
+        if(msaa) {
             stream.command(VX.TEXTURE_CREATE, [12, 37, 1, 1, 1, 1, 1, 1, 4, 16, 0]);
             stream.command(VX.VIEW_CREATE, [13, 12, 1, 37, 1, 0, 1, 0, 1, 0, 0, 0, 0]);
         }
@@ -134,21 +134,21 @@ async function stageMemoryOrder({device, check, readBytes}, indexed = false, msa
             stream.command(VX.MEMORY_CREATE, [id, array.byteLength, 0]);
             stream.command(VX.MEMORY_WRITE, [id, 0, 0, array.byteLength], new Uint8Array(array.buffer));
         };
-        if (indexed) {
+        if(indexed) {
             const triangle = [-1,-1, 3,-1, -1,3];
             const vertices = new Float32Array([0, 0, ...triangle, ...triangle, ...triangle]);
             upload(8, vertices);
             stream.command(VX.SET_VERTEX_BUFFER, [0, 8, 8, 0, vertices.byteLength - 8, 0]);
         }
-        for (let i = 0; i < draws; i++) {
-            if (indexed) {
+        for(let i = 0; i < draws; i++) {
+            if(indexed) {
                 const [IndexArray, type] = indices[i];
                 const array = new IndexArray([99, 31 + i * 3, 32 + i * 3, 33 + i * 3]);
                 upload(9 + i, array);
                 stream.command(VX.SET_INDEX_BUFFER, [9 + i, 0, 0, array.byteLength, 0, type]);
             }
             stream.command(VX.BEGIN_PASS, [], json({colors: [{view: msaa ? 13 : 7, resolve: msaa ? 7 : 0, load: 1, store: 0, clear: [0, 0, 0, 0]}], split_attachments: msaa, width: 1, height: 1}));
-            if (indexed) stream.command(VX.DRAW_INDEXED, [3, 1, 1, -31, 0]);
+            if(indexed) stream.command(VX.DRAW_INDEXED, [3, 1, 1, -31, 0]);
             else stream.command(VX.DRAW, [3, 1, 3 * i, 0]);
             stream.command(VX.END_PASS, []);
             stream.command(VX.COPY_BUFFER_IMAGE, [0, 2, 4 * i, 0, 0, 0, 6, 1, 0, 0, 1, 0, 0, 0, 1, 1, 1]);
@@ -178,7 +178,7 @@ async function reverseStageMemory({device, check, readBytes}) {
         const stream = new GXWriter(VX_MAGIC), json = value => new TextEncoder().encode(JSON.stringify(value));
         stream.command(VX.MEMORY_CREATE, [1, 8, 0]);
         stream.command(VX.MEMORY_CREATE, [2, 8, 0]);
-        for (const [i, {words}] of modules.entries()) {
+        for(const [i, {words}] of modules.entries()) {
             const bytes = new Uint8Array(words.buffer, words.byteOffset, words.byteLength);
             const stage = i ? 16 : 1;
             check(!lower_ordered_stage_memory_model(bytes, stage), "forward ordering accepted a reverse shader");

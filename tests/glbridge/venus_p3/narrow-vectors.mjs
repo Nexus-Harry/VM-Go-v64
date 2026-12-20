@@ -8,7 +8,7 @@ async function vectors({ device, check, readBytes }) {
         device, nagaUrl: new URL("../../../build/glbridge/vx_naga.wasm", import.meta.url).href,
     });
     const result = {};
-    for (const width of [8, 16]) {
+    for(const width of [8, 16]) {
         const type = `i${width}vec4`;
         const source = `#version 450
 #extension GL_EXT_shader_explicit_arithmetic_types_int${width} : require
@@ -121,7 +121,7 @@ ${operations.join("\n")}
         const stream = new GXWriter(VX_MAGIC);
         const descriptors = [];
         stream.command(VX.MEMORY_CREATE, [1, count * stride, 0]);
-        for (const i of bindings) {
+        for(const i of bindings) {
             const input = new DataView(new ArrayBuffer(4));
             input.setInt8(0, 120 - i);
             input.setInt8(1, 46 + i);
@@ -147,7 +147,7 @@ ${operations.join("\n")}
         check(vx.errors === 0 && vx.stats.dispatches === 2 && !vx.warnings.length, vx.warnings.join("\n"));
         const bytes = await readBytes(device, vx.memory(1).buffer, count * stride);
         const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-        for (const i of bindings) {
+        for(const i of bindings) {
             const offset = i * stride;
             const wide = Int16Array.of((i === 2 || i === 3 ? -32500 : -33500) - i)[0];
             const slim = Int8Array.of(162 - i + (pressure && i === 1 ? 6 : 0))[0];
@@ -156,7 +156,7 @@ ${operations.join("\n")}
         }
         const [pipeline] = vx.objects.get(3).nullVariants.values();
         const members = vx.descriptorMappings.get(pipeline.groups).members;
-        if (pressure) check(members.some(member => member.size === stride + 4), "overlapping narrow storage did not share a bank range");
+        if(pressure) check(members.some(member => member.size === stride + 4), "overlapping narrow storage did not share a bank range");
         check([1, 3].every(range => members.some(member => member.boundSize === range)), "short storage views were not banked");
         check(members.some(member => member.push && member.size === 16), "the bank truncated narrow push constants");
         return { hostStorageLimit: limit, descriptors: count, banked: members.length, verifiedBytes: count * 4,
@@ -200,7 +200,7 @@ void main() {
     if (x == 0) data.halfWord += product;
     data.tail[x] += int8_t(data.tail.length());` : ""}
 }` }];
-    if (storage) shaders.push({ stage: STAGE.vertex, source: `#version 450
+    if(storage) shaders.push({ stage: STAGE.vertex, source: `#version 450
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 layout(location=0) flat out i16vec2 toFragment;
@@ -242,8 +242,8 @@ void main() {
             entries: [{ binding: 0, resource: { buffer: packed } }, { binding: 2, resource: { buffer: uniforms } }] }) : null;
         const pushGroup = storage ? device.createBindGroup({ layout: pipeline.getBindGroupLayout(1),
             entries: [{ binding: 998, resource: { buffer: push } }] }) : null;
-        if (packed) device.queue.writeBuffer(packed, 0, Uint8Array.of(1, 2, 40, 0, 5, 6, 7, 8));
-        if (uniforms) {
+        if(packed) device.queue.writeBuffer(packed, 0, Uint8Array.of(1, 2, 40, 0, 5, 6, 7, 8));
+        if(uniforms) {
             const bytes = new DataView(new ArrayBuffer(48));
             bytes.setInt8(0, -14);
             bytes.setInt16(2, -3, true);
@@ -257,8 +257,8 @@ void main() {
         const encoder = device.createCommandEncoder();
         const pass = encoder.beginRenderPass({ colorAttachments: [{ view: image.createView(), loadOp: "clear", storeOp: "store" }] });
         pass.setPipeline(pipeline);
-        if (group) pass.setBindGroup(0, group);
-        if (pushGroup) pass.setBindGroup(1, pushGroup);
+        if(group) pass.setBindGroup(0, group);
+        if(pushGroup) pass.setBindGroup(1, pushGroup);
         pass.draw(3);
         pass.end();
         encoder.copyTextureToBuffer({ texture: image }, { buffer: output }, [2, 1]);
@@ -269,7 +269,7 @@ void main() {
             (14 - x) >> 2, Math.min((141 + x) >>> 2, 34 + 2 * x)]);
         check(result.join() === expected.join(), `fragment narrow integer arithmetic: ${result}`);
         const evidence = { width: 2, results: result };
-        if (packed) {
+        if(packed) {
             const bytes = await readBytes(device, packed, 8);
             const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
             evidence.storage = [data.getInt8(0), data.getInt8(1), data.getInt16(2, true), ...bytes.subarray(4)];
@@ -324,20 +324,20 @@ void main() {
         const initial = new Uint8Array(size).fill(0xb6), expected = initial.slice();
         const input = new Uint8Array(size);
         input.set([3, 255, 23, 0, 15, 200, 251, 255, 0x18, 0xfc, 240, 29], 4);
-        if (matrices) {
-            for (const byte of [4, 6, 7]) expected[byte] = input[byte];
+        if(matrices) {
+            for(const byte of [4, 6, 7]) expected[byte] = input[byte];
             const from = new DataView(input.buffer), to = new DataView(expected.buffer);
-            for (let i = 0; i < 2; i++) for (let c = 0; c < 2; c++) for (let r = 0; r < 3; r++) {
+            for(let i = 0; i < 2; i++) for(let c = 0; c < 2; c++) for(let r = 0; r < 3; r++) {
                 const value = 101 + i * 6 + c * 3 + r;
                 from.setFloat32(layout(i, c, r, !rowMajorOutput), value, true);
-                if (!indexed) to.setFloat32(layout(i, c, r, rowMajorOutput), value, true);
+                if(!indexed) to.setFloat32(layout(i, c, r, rowMajorOutput), value, true);
             }
-            if (indexed) for (let i = 0; i < 2; i++) {
-                for (let r = 0; r < 3; r++) to.setFloat32(layout(i, 1, r, rowMajorOutput), 133 + i * 6 + r, true);
+            if(indexed) for(let i = 0; i < 2; i++) {
+                for(let r = 0; r < 3; r++) to.setFloat32(layout(i, 1, r, rowMajorOutput), 133 + i * 6 + r, true);
                 to.setFloat32(layout(i, 0, 2 - i, rowMajorOutput), 101 + (1 - i) * 6 + i * 4, true);
             }
         } else {
-            for (const lane of [0, 2, 3, 4, 5]) {
+            for(const lane of [0, 2, 3, 4, 5]) {
                 expected[4 + lane] = input[10 + lane];
                 expected[10 + lane] = input[4 + lane];
             }

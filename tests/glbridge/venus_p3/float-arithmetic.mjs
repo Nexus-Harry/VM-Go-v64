@@ -67,10 +67,10 @@ void main() {
 }`;
     const [{ words }] = await compile([{ stage: STAGE.compute, source }], check);
     let modulos = 0;
-    for (let i = 5; i < words.length; i += words[i] >>> 16) {
+    for(let i = 5; i < words.length; i += words[i] >>> 16) {
         // GLSL has no FRem builtin. Keep the second mod's arguments and
         // exercise the separate SPIR-V instruction with the same shader.
-        if ((words[i] & 0xffff) === 141 && ++modulos === 2) words[i] = (words[i] & 0xffff0000) | 140;
+        if((words[i] & 0xffff) === 141 && ++modulos === 2) words[i] = (words[i] & 0xffff0000) | 140;
     }
     check(modulos === 2, "the probe needs distinct floating-point modulus and remainder operations");
     const shader = new Uint32Array(words.length + 2);
@@ -107,7 +107,7 @@ async function verify({ device, check, readBytes }, width) {
         state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
         return short ? state >>> 16 : state;
     };
-    for (let i = 0; i < 60; i++) cases.push([next(), next()]);
+    for(let i = 0; i < 60; i++) cases.push([next(), next()]);
     cases.push([0, one], [infinity + sign, one]);
     const input = short ? Uint16Array.from(cases.flat()) : Uint32Array.from(cases.flat());
     const outputSize = cases.length * resultsPerCase * input.BYTES_PER_ELEMENT;
@@ -148,7 +148,7 @@ async function verify({ device, check, readBytes }, width) {
             return value < 0 || Object.is(value, -0) ? -rounded : rounded;
         };
         let checked = 0;
-        for (let i = 0; i < cases.length; i++) {
+        for(let i = 0; i < cases.length; i++) {
             const a = source[getFloat](2 * i * stride, true);
             const b = source[getFloat]((2 * i + 1) * stride, true);
             const min = Number.isNaN(a) ? b : Number.isNaN(b) ? a : Math.min(a, b);
@@ -170,9 +170,9 @@ async function verify({ device, check, readBytes }, width) {
                 product(a, 0.75) + product(b, 0.25),
                 product(a, a) - product(b, b), length, Math.sqrt(rounded(2 * product(delta, delta))),
                 a / length, a - product(twice, b), ...transcendentals];
-            for (const [j, value] of values.entries()) {
+            for(const [j, value] of values.entries()) {
                 // Check exact exceptional results separately from finite native approximations.
-                if (j >= 38 && Number.isFinite(a) && a !== 0 && !Number.isNaN(value) &&
+                if(j >= 38 && Number.isFinite(a) && a !== 0 && !Number.isNaN(value) &&
                     !(functions[j - 38] === "atanh" && Math.abs(a) === 1)) continue;
                 checked++;
                 const offset = (i * values.length + j) * stride;

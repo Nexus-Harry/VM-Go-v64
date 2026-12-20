@@ -88,10 +88,10 @@ function cached_pipelines(vk, ctx, a, graphics, handler)
                 ctx.objects.get(stage.module)?.address)))
         return handler(vk, ctx, a) || null;
 
-    const entries = cache.entries ??= new Map();
+    const entries = cache.entries ?? (cache.entries = new Map());
     const lifetime = id => {
         const obj = ctx.objects.get(id);
-        return obj && (obj.cache_identity ??= vk.new_rid());
+        return obj && (obj.cache_identity ?? (obj.cache_identity = vk.new_rid()));
     };
     a.ret = VK_SUCCESS;
     for(const [i, info] of infos.entries())
@@ -360,8 +360,8 @@ function lower_isolated_helper_input(bytes, ordered = false)
 {
     const words = new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >>> 2);
     let builtin = 0, bool = 0, input = 0, fragments = 0, group = false, body = false;
-    const subgroupScopes = new Set();
-    let entry = 0, initialBlock = false;
+    const subgroup_scopes = new Set();
+    let entry = 0, initial_block = false;
     for(let i = 5; i < words.length;)
     {
         const n = words[i] >>> 16, op = words[i] & 65535;
@@ -369,26 +369,26 @@ function lower_isolated_helper_input(bytes, ordered = false)
         if(op === 15) { if(words[i + 1] !== 4) return null; entry = words[i + 2]; fragments++; }
         if(op === 20) bool = words[i + 1]; // OpTypeBool
         if(op === 71 && n === 4 && words[i + 2] === 11 && words[i + 3] === 23) builtin = words[i + 1];
-        if(op === 43 && n === 4 && words[i + 3] === 3) subgroupScopes.add(words[i + 2]);
+        if(op === 43 && n === 4 && words[i + 3] === 3) subgroup_scopes.add(words[i + 2]);
         if(op === 32 && words[i + 2] === 1 && words[i + 3] === bool) input = words[i + 1];
         if(op === 54)
         {
             body = true;
-            initialBlock = words[i + 2] === entry;
+            initial_block = words[i + 2] === entry;
         }
         if(body)
         {
             // Derivatives before the first helper load in the entry block
             // cannot depend on that input. End the proof at a call or branch.
             if(op === 57 || op >= 249 && op <= 254 || op === 61 && words[i + 3] === builtin)
-                initialBlock = false;
-            if(initialBlock && op >= 207 && op <= 215) { i += n; continue; }
-            if(op >= 333 && op <= 364 && subgroupScopes.has(words[i + 3])) group = true;
+                initial_block = false;
+            if(initial_block && op >= 207 && op <= 215) { i += n; continue; }
+            if(op >= 333 && op <= 364 && subgroup_scopes.has(words[i + 3])) group = true;
             // Subgroup-scoped memory barriers cannot communicate between
             // singleton groups. Storage image reads and writes have explicit
             // coordinates and no implicit derivatives, just like buffer I/O.
-            else if(!(op === 224 && subgroupScopes.has(words[i + 1]) && subgroupScopes.has(words[i + 2]) ||
-                op === 225 && subgroupScopes.has(words[i + 1]) ||
+            else if(!(op === 224 && subgroup_scopes.has(words[i + 1]) && subgroup_scopes.has(words[i + 2]) ||
+                op === 225 && subgroup_scopes.has(words[i + 1]) ||
                 op >= 227 && op <= 242 || op >= 109 && op <= 200 || op === 98 || op === 99 ||
                 [54, 55, 56, 57, 59, 61, 62, 65, 66, 79, 80, 81, 82, 83, 245, 247, 248, 249, 250, 253, 254].includes(op)))
                 return null;
@@ -398,7 +398,7 @@ function lower_isolated_helper_input(bytes, ordered = false)
         i += n;
     }
     if(fragments !== 1 || !group && !ordered || !input || !builtin) return null;
-    const result = Array.from(words.subarray(0, 5)), privatePointer = result[3]++;
+    const result = Array.from(words.subarray(0, 5)), private_pointer = result[3]++;
     for(let i = 5; i < words.length;)
     {
         const n = words[i] >>> 16, op = words[i] & 65535, instruction = words.subarray(i, i + n);
@@ -415,8 +415,8 @@ function lower_isolated_helper_input(bytes, ordered = false)
         {
             if(n !== 4 || instruction[1] !== input || instruction[3] !== 1) return null;
             const initial = result[3]++;
-            result.push(4 << 16 | 32, privatePointer, 6, bool, 3 << 16 | 42, bool, initial,
-                5 << 16 | 59, privatePointer, builtin, 6, initial);
+            result.push(4 << 16 | 32, private_pointer, 6, bool, 3 << 16 | 42, bool, initial,
+                5 << 16 | 59, private_pointer, builtin, 6, initial);
         }
         else result.push(...instruction);
     }
@@ -479,14 +479,14 @@ function static_viewport_regions(state)
     const regions = [];
     for(let i = 0; i < count; i++)
     {
-        const { x, y, width, height, minDepth, maxDepth } = state.pViewports[i];
+        const { x, y, width, height, minDepth: min_depth, maxDepth: max_depth } = state.pViewports[i];
         const { offset: { x: sx, y: sy }, extent: { width: sw, height: sh } } = state.pScissors[i];
         if(![x, y, width, height, sx, sy, sw, sh].every(Number.isSafeInteger) ||
-            ![minDepth, maxDepth].every(Number.isFinite) || minDepth < 0 || minDepth > maxDepth || maxDepth > 1 ||
+            ![min_depth, max_depth].every(Number.isFinite) || min_depth < 0 || min_depth > max_depth || max_depth > 1 ||
             x < 0 || y < 0 || width <= 0 || height <= 0 || sw <= 0 || sh <= 0 ||
             sx < x || sy < y || sx + sw > x + width || sy + sh > y + height ||
             regions.some(({ scissor: [ox, oy, ow, oh] }) => sx < ox + ow && ox < sx + sw && sy < oy + oh && oy < sy + sh)) return null;
-        regions.push({ viewport: [x, y, width, height, minDepth, maxDepth], scissor: [sx, sy, sw, sh] });
+        regions.push({ viewport: [x, y, width, height, min_depth, max_depth], scissor: [sx, sy, sw, sh] });
     }
     return regions;
 }
@@ -715,19 +715,19 @@ export const PIPELINE_HANDLERS = {
         const device = ctx.objects.get(a.device);
         if(vk.experimental_core14)
         {
-            const bufferPointers = new Set();
-            let entryCount = 0;
+            const buffer_pointers = new Set();
+            let entry_count = 0;
             for(let at = 5; at < (bytes.length >>> 2);)
             {
                 const count = code[at] >>> 16;
                 if(!count || at + count > (bytes.length >>> 2)) break;
                 const op = code[at] & 0xffff;
-                if(op === 15 && ++entryCount > 1) module.multiple_entries = true;
+                if(op === 15 && ++entry_count > 1) module.multiple_entries = true;
                 // Uniform includes legacy BufferBlock. Only a storage
                 // buffer can legally be written through these pointers.
-                if(op === 32 && (code[at + 2] === 2 || code[at + 2] === 12)) bufferPointers.add(code[at + 1]);
-                if([55, 59, 65, 66, 67, 83].includes(op) && bufferPointers.has(code[at + 1])) bufferPointers.add(code[at + 2]);
-                if(op === 62 && bufferPointers.has(code[at + 1])) module.buffer_write = true;
+                if(op === 32 && (code[at + 2] === 2 || code[at + 2] === 12)) buffer_pointers.add(code[at + 1]);
+                if([55, 59, 65, 66, 67, 83].includes(op) && buffer_pointers.has(code[at + 1])) buffer_pointers.add(code[at + 2]);
+                if(op === 62 && buffer_pointers.has(code[at + 1])) module.buffer_write = true;
                 if(op === 16 && count === 3 && code[at + 2] === 9) module.early_fragment = true;
                 if(op === 25 && code[at + 7] === 2) module.storage_image = true;
                 if(op === 14 && code[at + 1] === 5348) module.physical = true;
@@ -1082,29 +1082,29 @@ export const PIPELINE_HANDLERS = {
             if(!stages.some(phase)) continue;
             const topology = info.pInputAssemblyState;
             const discard = !!info.pRasterizationState?.rasterizerDiscardEnable;
-            const vertexOnly = discard && stages.length === 1 && stages[0].stage === 1;
-            const reverse = !vertexOnly && stages.some(stage => phase(stage) < 0 || ctx.objects.get(stage.module)?.bidirectional_memory_stage);
+            const vertex_only = discard && stages.length === 1 && stages[0].stage === 1;
+            const reverse = !vertex_only && stages.some(stage => phase(stage) < 0 || ctx.objects.get(stage.module)?.bidirectional_memory_stage);
             const desc = graphics_pipeline(ctx, info, !!device?.experimental_rendering_local_read, !!device?.vertex_divisor);
             const fragment = stages.find(stage => stage.stage === 16);
-            const fragmentModule = ctx.objects.get(fragment?.module);
-            const captureVertex = !!phase(stages.find(stage => stage.stage === 1) || {});
+            const fragment_module = ctx.objects.get(fragment?.module);
+            const capture_vertex = !!phase(stages.find(stage => stage.stage === 1) || {});
             let rendering = info.pNext;
             while(rendering && rendering.sType !== STYPE_PIPELINE_RENDERING_CREATE_INFO) rendering = rendering.pNext;
-            const replayFormat = desc.depth_format === 126 ? !desc.depth?.stencil :
+            const replay_format = desc.depth_format === 126 ? !desc.depth?.stencil :
                 desc.depth_format === 127 ? !desc.depth?.test : desc.depth_format === 129 &&
                     (!rendering || (!desc.depth?.test || rendering.depthAttachmentFormat === 129) &&
                         (!desc.depth?.stencil || rendering.stencilAttachmentFormat === 129));
-            const depthReplay = replayFormat && desc.depth &&
+            const depth_replay = replay_format && desc.depth &&
                 !desc.depth_bias && !desc.depth_clamp && !info.pDepthStencilState?.depthBoundsTestEnable &&
-                (fragmentModule?.late_depth_replay || fragmentModule?.early_depth_replay) &&
+                (fragment_module?.late_depth_replay || fragment_module?.early_depth_replay) &&
                 desc.targets.filter(target => target.format).length === 1 &&
                 desc.dynamic.every(state => [0, 1, 4, 6, 7, 8, 1000267002, 1000267003, 1000267004, 1000377004].includes(state));
-            const colorReplay = vk.experimental_core14 && !discard && fragmentModule?.serialize_memory_stage &&
+            const color_replay = vk.experimental_core14 && !discard && fragment_module?.serialize_memory_stage &&
                 [0, 1, 2, 3, 4, 5].includes(topology?.topology) && desc.targets.some(target => target.format) &&
-                (!desc.depth_format || depthReplay) && !desc.view_mask && !desc.alpha_to_coverage;
-            const replay = vk.experimental_core14 && !vertexOnly && !discard && fragmentModule?.serialize_memory_stage &&
+                (!desc.depth_format || depth_replay) && !desc.view_mask && !desc.alpha_to_coverage;
+            const replay = vk.experimental_core14 && !vertex_only && !discard && fragment_module?.serialize_memory_stage &&
                 !desc.targets.some(target => target.format) && !desc.depth_format && !desc.view_mask;
-            if(vk.experimental_core14 && desc.depth_format && fragmentModule?.serialize_memory_stage && !colorReplay)
+            if(vk.experimental_core14 && desc.depth_format && fragment_module?.serialize_memory_stage && !color_replay)
             {
                 a.pPipelines?.fill(0);
                 a.ret = VK_ERROR_FEATURE_NOT_PRESENT;
@@ -1112,14 +1112,14 @@ export const PIPELINE_HANDLERS = {
                 return null;
             }
             const connected = [2, 4, 5].includes(topology?.topology);
-            if(!device?.experimental_stage_ordering || !vertexOnly && stages.length !== 2 ||
+            if(!device?.experimental_stage_ordering || !vertex_only && stages.length !== 2 ||
                 stages.some(stage => phase(stage) && Math.abs(phase(stage)) !== stage.stage) ||
-                !stages.some(stage => stage.stage === 1) || !vertexOnly && !stages.some(stage => stage.stage === 16) ||
+                !stages.some(stage => stage.stage === 1) || !vertex_only && !stages.some(stage => stage.stage === 16) ||
                 ![0, 1, 2, 3, 4, 5].includes(topology?.topology) ||
                 topology.primitiveRestartEnable && !connected ||
-                discard && !vertexOnly || info.pRasterizationState?.polygonMode ||
+                discard && !vertex_only || info.pRasterizationState?.polygonMode ||
                 ![1, 4].includes(info.pMultisampleState?.rasterizationSamples || 1) ||
-                fragmentModule?.serialize_memory_stage && desc.alpha_to_coverage)
+                fragment_module?.serialize_memory_stage && desc.alpha_to_coverage)
             {
                 a.pPipelines?.fill(0);
                 a.ret = VK_ERROR_FEATURE_NOT_PRESENT;
@@ -1128,8 +1128,8 @@ export const PIPELINE_HANDLERS = {
             }
             const serial = stages.filter(stage => ctx.objects.get(stage.module)?.serialize_memory_stage)
                 .reduce((mask, stage) => mask | stage.stage, 0);
-            ordered.set(info, { reverse, replay, colorReplay, depthReplay, earlyDepth: fragmentModule?.early_depth_replay,
-                captureVertex, serial: vertexOnly ? 1 : serial });
+            ordered.set(info, { reverse, replay, colorReplay: color_replay, depthReplay: depth_replay, earlyDepth: fragment_module?.early_depth_replay,
+                captureVertex: capture_vertex, serial: vertex_only ? 1 : serial });
         }
         for(const { info } of attempts)
         {
@@ -1201,17 +1201,17 @@ export const PIPELINE_HANDLERS = {
             if(ordered.has(info))
             {
                 desc.experimental_stage_ordering = true;
-                const { reverse, replay, colorReplay, depthReplay, earlyDepth, captureVertex, serial } = ordered.get(info);
-                if(colorReplay) desc.experimental_fragment_color_replay = true;
-                if(colorReplay && depthReplay)
+                const { reverse, replay, colorReplay: color_replay, depthReplay: depth_replay, earlyDepth: early_depth, captureVertex: capture_vertex, serial } = ordered.get(info);
+                if(color_replay) desc.experimental_fragment_color_replay = true;
+                if(color_replay && depth_replay)
                 {
-                    if(earlyDepth) desc.experimental_early_depth_replay = true;
+                    if(early_depth) desc.experimental_early_depth_replay = true;
                     else desc.experimental_late_depth_replay = true;
                 }
                 if(replay)
                 {
                     desc.experimental_fragment_replay = true;
-                    if(captureVertex) desc.experimental_capture_ordered_vertex = true;
+                    if(capture_vertex) desc.experimental_capture_ordered_vertex = true;
                 }
                 if(reverse) desc.experimental_reverse_stage_ordering = true;
                 if(serial) desc.experimental_serial_graphics_stages = serial;
@@ -1232,9 +1232,9 @@ export const PIPELINE_HANDLERS = {
             if(desc.polygon && device?.experimental_non_solid) desc.experimental_non_solid = true;
             // Static discard still executes vertex image writes. Use capture
             // after descriptor specialization, without expanding point sprites.
-            const vertexDiscard = vk.experimental_core14 && desc.discard &&
+            const vertex_discard = vk.experimental_core14 && desc.discard &&
                 desc.stages.length === 1 && desc.stages[0].stage === 1;
-            if(!vertexDiscard && device?.experimental_large_points && (desc.topology === 0 || desc.polygon === 2))
+            if(!vertex_discard && device?.experimental_large_points && (desc.topology === 0 || desc.polygon === 2))
             {
                 desc.experimental_large_points = true;
                 if(vk.experimental_wide_points) desc.max_point_size = 256;

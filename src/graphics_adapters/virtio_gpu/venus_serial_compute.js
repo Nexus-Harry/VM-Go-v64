@@ -322,8 +322,8 @@ class SerialStageImageAtomics
         // descriptor, without passing a function-local pointer across functions.
         if(indexed) signature.push(indexed.indexType);
         const key = signature.join();
-        const targetKey = (indexed?.root ?? global) + "/" + key;
-        if(this.conditionalStores.has(targetKey)) return this.conditionalStores.get(targetKey);
+        const target_key = (indexed?.root ?? global) + "/" + key;
+        if(this.conditionalStores.has(target_key)) return this.conditionalStores.get(target_key);
         let type = this.types.get(key);
         if(!type)
         {
@@ -353,7 +353,7 @@ class SerialStageImageAtomics
         emit(out, OP.LABEL, done);
         emit(out, OP.RETURN);
         emit(out, OP.FUNCTION_END);
-        this.conditionalStores.set(targetKey, fn);
+        this.conditionalStores.set(target_key, fn);
         return fn;
     }
 
@@ -425,7 +425,7 @@ function lower_memory_model(bytes, device_scope, fragment_atomics, ordered_stage
     let wide_fence = false, external_atomic = false, scoped_atomic = false;
     let entry_block = false;
     const barrier_masks = new Map();
-    const physicalTypes = new Set(), physicalPointers = new Set();
+    const physical_types = new Set(), physical_pointers = new Set();
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const code = Array.from({ length: 5 }, (_, i) => view.getUint32(i * 4, true));
     const image_atomics = serial && !shared_scope ? new SerialStageImageAtomics(code) : null;
@@ -436,7 +436,7 @@ function lower_memory_model(bytes, device_scope, fragment_atomics, ordered_stage
     let logical = false, atomic_stages = true, device_constant, relaxed_constant, declaration_at = -1;
     const ordered = ordered_stage !== null;
     const phase_semantics = release ? 0x2044 : 0x4042;
-    let imageAccess = false, imageFence = false, published = false, needsReplay = false;
+    let image_access = false, image_fence = false, published = false, needs_replay = false;
     let entries = 0, ordered_atomics = 0, ordered_operations = 0, has_loop = false;
     const added_constants = [];
     function barrier_mask(semantics)
@@ -493,9 +493,9 @@ function lower_memory_model(bytes, device_scope, fragment_atomics, ordered_stage
                     continue;
                 }
             }
-            if(op === OP.TYPE_POINTER && w[1] === PHYSICAL_STORAGE_BUFFER) physicalTypes.add(w[0]);
-            if(physicalTypes.has(w[0]) && [OP.ACCESS_CHAIN, OP.IN_BOUNDS_ACCESS_CHAIN, OP.LOAD].includes(op))
-                physicalPointers.add(w[1]);
+            if(op === OP.TYPE_POINTER && w[1] === PHYSICAL_STORAGE_BUFFER) physical_types.add(w[0]);
+            if(physical_types.has(w[0]) && [OP.ACCESS_CHAIN, OP.IN_BOUNDS_ACCESS_CHAIN, OP.LOAD].includes(op))
+                physical_pointers.add(w[1]);
             if(op === OP.TYPE_POINTER && (w[1] === STORAGE_BUFFER || w[1] === PHYSICAL_STORAGE_BUFFER)) ssbo_types.add(w[0]);
             if([OP.VARIABLE, OP.ACCESS_CHAIN, OP.IN_BOUNDS_ACCESS_CHAIN].includes(op) && ssbo_types.has(w[0])) ssbo_pointers.add(w[1]);
             image_atomics?.observe(op, w, word_types, signed_words);
@@ -505,7 +505,7 @@ function lower_memory_model(bytes, device_scope, fragment_atomics, ordered_stage
                 continue;
             }
         }
-        if(op === OP.TYPE_POINTER && (w[1] === STORAGE_BUFFER || physicalTypes.has(w[0]) || shared_types.has(w[0]) || shared_scope && w[1] === IMAGE_STORAGE) && word_types.has(w[2])) storage_types.set(w[0], w[2]);
+        if(op === OP.TYPE_POINTER && (w[1] === STORAGE_BUFFER || physical_types.has(w[0]) || shared_types.has(w[0]) || shared_scope && w[1] === IMAGE_STORAGE) && word_types.has(w[2])) storage_types.set(w[0], w[2]);
         if([OP.VARIABLE, OP.ACCESS_CHAIN, OP.IN_BOUNDS_ACCESS_CHAIN].includes(op) && storage_types.has(w[0]))
             storage_pointers.set(w[1], storage_types.get(w[0]));
         if(ordered)
@@ -543,19 +543,19 @@ function lower_memory_model(bytes, device_scope, fragment_atomics, ordered_stage
         // intra-dispatch communication and loops on the replay path.
         if(!ordered && device_scope)
         {
-            if(op === OP.FUNCTION_CALL || op === OP.LOOP_MERGE || op >= 227 && op <= 242) needsReplay = true;
+            if(op === OP.FUNCTION_CALL || op === OP.LOOP_MERGE || op >= 227 && op <= 242) needs_replay = true;
             if(op >= 87 && op <= 99)
             {
                 if(published) return null;
-                imageAccess = true;
+                image_access = true;
             }
             if(op === OP.MEMORY_BARRIER)
             {
                 const semantics = constants.get(w[1])?.value;
                 if(w.length !== 2 || constants.get(w[0])?.value !== SCOPE_DEVICE ||
-                    !(semantics === 0x4808 && !imageAccess || semantics === 0x2808 && imageAccess)) return null;
+                    !(semantics === 0x4808 && !image_access || semantics === 0x2808 && image_access)) return null;
                 published = semantics === 0x2808;
-                imageFence = true;
+                image_fence = true;
                 continue;
             }
         }
@@ -604,18 +604,18 @@ function lower_memory_model(bytes, device_scope, fragment_atomics, ordered_stage
             if(shared_scope && scope?.value === shared_scope)
             {
                 scoped_atomic = true;
-                if(rendezvous) barrier_scope ??= w[scope_index];
+                if(rendezvous) barrier_scope = barrier_scope ?? w[scope_index];
             }
             const extremum = op >= OP.ATOMIC_SMIN && op <= OP.ATOMIC_UMAX;
             // Volatile alone does not add acquire/release ordering.
             // Keep each operation as an observable WGSL storage atomic.
-            const volatileAtomic = semantics?.value === 0x8000 && !ordered;
-            const step = (serial || volatileAtomic) && (op === OP.ATOMIC_INCREMENT || op === OP.ATOMIC_DECREMENT);
+            const volatile_atomic = semantics?.value === 0x8000 && !ordered;
+            const step = (serial || volatile_atomic) && (op === OP.ATOMIC_INCREMENT || op === OP.ATOMIC_DECREMENT);
             if(!(RELAXED_STORAGE_ATOMICS.has(op) || step || serial && extremum &&
                 (image || signed_words.has(type) === (op === OP.ATOMIC_SMIN || op === OP.ATOMIC_SMAX))) || !logical || !atomic_stages ||
                 w.length !== (store ? 4 : op === OP.ATOMIC_LOAD || step ? 5 : compare ? 8 : 6) || !type || (!store && type !== w[0]) ||
-                !semantics || !ordered && !volatileAtomic && semantics.value !== 0 ||
-                compare && !serial && constants.get(w[scope_index + 2])?.value !== (volatileAtomic ? 0x8000 : 0) ||
+                !semantics || !ordered && !volatile_atomic && semantics.value !== 0 ||
+                compare && !serial && constants.get(w[scope_index + 2])?.value !== (volatile_atomic ? 0x8000 : 0) ||
                 !(serial ? replay_scope(scope?.value) : scope?.value === SCOPE_QUEUE_FAMILY || scope?.value === SCOPE_DEVICE && device_scope)) return null;
             if(ordered)
             {
@@ -641,7 +641,7 @@ function lower_memory_model(bytes, device_scope, fragment_atomics, ordered_stage
                 if(semantics.value) ordered_operations++;
                 // A serial turn has exclusive access to the physical bank.
                 // Preserve the exact address and perform aligned scalar I/O.
-                if(!shared_scope && physicalPointers.has(pointer) && (store || op === OP.ATOMIC_LOAD))
+                if(!shared_scope && physical_pointers.has(pointer) && (store || op === OP.ATOMIC_LOAD))
                 {
                     if(store) emit(code, OP.STORE, pointer, w[3], ALIGNED, 4);
                     else emit(code, OP.LOAD, w[0], w[1], pointer, ALIGNED, 4);
@@ -670,7 +670,7 @@ function lower_memory_model(bytes, device_scope, fragment_atomics, ordered_stage
                 w[scope_index + 1] = relaxed_constant;
                 if(compare) w[scope_index + 2] = relaxed_constant;
             }
-            if(volatileAtomic)
+            if(volatile_atomic)
             {
                 if(relaxed_constant === undefined)
                 {
@@ -732,7 +732,7 @@ function lower_memory_model(bytes, device_scope, fragment_atomics, ordered_stage
             const first = op === OP.LOAD || op === OP.COPY_MEMORY_SIZED ? 3 : 2;
             if(w.length > first)
             {
-                const storage = id => serial && (ssbo_pointers.has(id) || legacy_pointers.has(id) || physicalPointers.has(id) || shared_pointers.has(id));
+                const storage = id => serial && (ssbo_pointers.has(id) || legacy_pointers.has(id) || physical_pointers.has(id) || shared_pointers.has(id));
                 const load = id => storage(id) ? MAKE_POINTER_VISIBLE : 0;
                 const store = id => storage(id) ? MAKE_POINTER_AVAILABLE : 0;
                 // CopyMemory carries target and source memory operands independently.
@@ -775,7 +775,7 @@ function lower_memory_model(bytes, device_scope, fragment_atomics, ordered_stage
     // Subgroups have one lane and workgroup ordering adds its own barriers.
     if(shared_scope && !shared_barrier && !scoped_atomic) return null;
     if(compute && (!shared_scope && !ordered_atomics || has_loop)) return null;
-    if(imageFence && (!imageAccess || needsReplay || !atomic_stages || !logical || entries !== 1)) return null;
+    if(image_fence && (!image_access || needs_replay || !atomic_stages || !logical || entries !== 1)) return null;
     if(ordered && (!logical || entries !== 1 || !serial && !ordered_atomics || !ordered_operations)) return null;
     if(serial && has_loop && !bounded_stage_loops(code, declaration_at, constants, word_types, signed_words)) return null;
     if(image_atomics?.pointers.size)
@@ -828,7 +828,7 @@ function bounded_stage_loops(code, start, typed_constants, words, signed)
             {
                 if(instructions.some(([op, args]) => op === OP.SWITCH && !selectors.has(args[0]))) return false;
                 try { loop_budget(instructions, labels, owners, constants, words, uints, true); }
-                catch { return false; }
+                catch(e) { return false; }
             }
             instructions = []; labels = new Map(); owners = []; loop = false;
         }
@@ -1241,20 +1241,20 @@ function lower_polling(code, uint, pointer_types)
         const { block: header, args: [merge, latch, control] } = marker;
         const start = labels.get(header), end = labels.get(merge), next = labels.get(latch);
         if(control || !(start < next && next < end)) return null;
-        const testIndex = body.findIndex((inst, i) => i > start && i < end && inst.op === OP.BRANCH_CONDITIONAL);
-        const test = body[testIndex];
+        const test_index = body.findIndex((inst, i) => i > start && i < end && inst.op === OP.BRANCH_CONDITIONAL);
+        const test = body[test_index];
         if(!test || !test.args.slice(1).includes(merge)) return null;
         // Both pre-test and post-test polls are allowed. The retry edge
         // must go straight back to the header through empty blocks only.
         let retry = test.args[1] === merge ? test.args[2] : test.args[1];
-        for(let i = testIndex + 1; i < end; i += 2)
+        for(let i = test_index + 1; i < end; i += 2)
         {
             if(labels.get(retry) !== i || predecessors.get(retry)?.size !== 1 ||
                 body[i + 1].op !== OP.BRANCH) return null;
             retry = body[i + 1].args[0];
         }
-        if(retry !== header || test.block !== latch && next < testIndex) return null;
-        const condition = body.slice(start, testIndex);
+        if(retry !== header || test.block !== latch && next < test_index) return null;
+        const condition = body.slice(start, test_index);
         const pure = i => i.op === OP.ATOMIC_LOAD ||
             [OP.ATOMIC_IADD, OP.ATOMIC_ISUB, OP.ATOMIC_OR, OP.ATOMIC_XOR, OP.ATOMIC_UMAX].includes(i.op) &&
                 constants.get(i.args[5]) === 0 ||

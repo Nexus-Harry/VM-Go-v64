@@ -175,7 +175,7 @@ try
         path.join(disk_cache, "disk-reopen.log"));
 
     const digest = createHash("sha256");
-    for await(const chunk of fs.createReadStream(disk, { highWaterMark: 8 << 20 })) digest.update(chunk);
+    for await (const chunk of fs.createReadStream(disk, { highWaterMark: 8 << 20 })) digest.update(chunk);
     fs.linkSync(disk, output);
     console.log(`${digest.digest("hex")}  ${output}`);
 }

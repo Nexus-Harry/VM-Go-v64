@@ -31,7 +31,7 @@ test("an official fraction must execute every repeated information case exactly 
         let receive;
         const log = receive_mustpass({ add_listener(_, cb) { receive = cb; }, remove_listener() {} },
             dir, record, () => {}, new Set(["shader"]), ["info"]);
-        const qpa = cases.map(name => '#beginTestCaseResult ' + name +
+        const qpa = cases.map(name => "#beginTestCaseResult " + name +
             '\n<Result StatusCode="Pass">Pass</Result>\n#endTestCaseResult\n').join("") + "#endSession\n";
         for(const byte of Buffer.from(qpa)) receive(byte);
         log.close();
@@ -76,7 +76,7 @@ test("record a required case skipped by the master", t => {
     const capture = receive_mustpass(receiver, dir, record, () => {}, new Set(["dEQP-VK.required"]));
     for(const name of ["dEQP-VK.required", "dEQP-VK.optional"])
     {
-        const block = '#beginTestCaseResult ' + name +
+        const block = "#beginTestCaseResult " + name +
             '\n<Result StatusCode="NotSupported">feature disabled at sample.cpp:42</Result>\n#endTestCaseResult\n';
         for(const byte of Buffer.from(block)) onByte(byte);
     }

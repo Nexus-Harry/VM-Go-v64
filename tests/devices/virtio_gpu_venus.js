@@ -11,7 +11,7 @@
 // the device's protocol, from Mesa's) encodes requests and decodes replies.
 
 import assert from "assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync as read_file_sync } from "node:fs";
 import url from "node:url";
 
 const __dirname = url.fileURLToPath(new URL(".", import.meta.url));
@@ -351,10 +351,10 @@ assert.equal(rgba8.optimalTilingFeatures & 0x1181, 0x1181, "R8G8B8A8_UNORM: samp
 assert.equal(rgba8.bufferFeatures & 0x40, 0x40, "and a vertex format");
 for(const [format, depth_compare] of [[124, true], [126, true], [127, false], [37, false]])
 {
-    const { pFormatProperties } = call("vkGetPhysicalDeviceFormatProperties2", { physicalDevice: PHYSICAL_DEVICE, format,
+    const { pFormatProperties: p_format_properties } = call("vkGetPhysicalDeviceFormatProperties2", { physicalDevice: PHYSICAL_DEVICE, format,
         pFormatProperties: { sType: 1000059002, pNext: { sType: 1000360000 } } });
-    const flags = pFormatProperties.formatProperties.optimalTilingFeatures;
-    assert.equal(pFormatProperties.pNext.optimalTilingFeatures, flags + (depth_compare ? 0x200000000 : 0), "VkFormatProperties3 bits");
+    const flags = p_format_properties.formatProperties.optimalTilingFeatures;
+    assert.equal(p_format_properties.pNext.optimalTilingFeatures, flags + (depth_compare ? 0x200000000 : 0), "VkFormatProperties3 bits");
 }
 
 reply = call("vkGetPhysicalDeviceImageFormatProperties2", { physicalDevice: PHYSICAL_DEVICE,
@@ -404,9 +404,9 @@ console.log("PASS: the instance and physical device queries");
     const REJECTED_DEVICE = 0x2100, SERIAL_DEVICE = 0x2101, PLAIN_DEVICE = 0x2102, EXT_ONLY_DEVICE = 0x2103;
     const VK_INCOMPLETE = 5, VK_ERROR_EXTENSION_NOT_PRESENT = -7, VK_ERROR_FEATURE_NOT_PRESENT = -8;
     const memory_model_features = (invoke, sType) => {
-        const { pFeatures } = invoke("vkGetPhysicalDeviceFeatures2", { physicalDevice: PHYSICAL_DEVICE,
+        const { pFeatures: p_features } = invoke("vkGetPhysicalDeviceFeatures2", { physicalDevice: PHYSICAL_DEVICE,
             pFeatures: { sType: 1000059000, pNext: { sType } } });
-        const features = pFeatures.pNext;
+        const features = p_features.pNext;
         assert.equal(features.sType, sType);
         return [features.vulkanMemoryModel, features.vulkanMemoryModelDeviceScope,
             features.vulkanMemoryModelAvailabilityVisibilityChains];
@@ -430,12 +430,12 @@ console.log("PASS: the instance and physical device queries");
     assert.equal(create_device(call, REJECTED_DEVICE, extension, requested), VK_ERROR_EXTENSION_NOT_PRESENT);
     assert.equal(create_device(call, REJECTED_DEVICE, [], requested), VK_ERROR_FEATURE_NOT_PRESENT);
     assert.equal(create_device(call, REJECTED_DEVICE, ["constructor"]), VK_ERROR_EXTENSION_NOT_PRESENT);
-    for(const pNext of [{ sType: 49, protectedMemory: 1 }, { sType: 51, descriptorIndexing: 1 },
+    for(const p_next of [{ sType: 49, protectedMemory: 1 }, { sType: 51, descriptorIndexing: 1 },
         { sType: 51, separateDepthStencilLayouts: 1 }, { sType: 1000241000, separateDepthStencilLayouts: 1 },
         { sType: 53, maintenance4: 1 }, { sType: 1000413000, maintenance4: 1 }, { sType: 1000286000, nullDescriptor: 1 },
         { sType: 1000059000, features: { sparseBinding: 1 } }])
     {
-        assert.equal(create_device(call, REJECTED_DEVICE, [], pNext), VK_ERROR_FEATURE_NOT_PRESENT);
+        assert.equal(create_device(call, REJECTED_DEVICE, [], p_next), VK_ERROR_FEATURE_NOT_PRESENT);
     }
     assert.ok(!ctx.objects.has(REJECTED_DEVICE));
     assert.equal(create_device(call, PLAIN_DEVICE), 0);
@@ -635,8 +635,8 @@ console.log("PASS: experimental descriptor limits and buffer addresses are isola
 
     model.experimental_inline_uniform_block = true;
     assert.equal(features(type).inlineUniformBlock, 1);
-    const { inlineUniformBlock, descriptorBindingInlineUniformBlockUpdateAfterBind } = features(53);
-    assert.deepEqual([inlineUniformBlock, descriptorBindingInlineUniformBlockUpdateAfterBind], [1, 0]);
+    const { inlineUniformBlock: inline_uniform_block, descriptorBindingInlineUniformBlockUpdateAfterBind: descriptor_binding_inline_uniform_block_update_after_bind } = features(53);
+    assert.deepEqual([inline_uniform_block, descriptor_binding_inline_uniform_block_update_after_bind], [1, 0]);
     assert.equal(call("vkCreateDevice", { physicalDevice: PHYSICAL_DEVICE, pDevice: device, pCreateInfo: create_info }).ret, 0);
     const inline = (binding, descriptorCount) => ({ binding, descriptorType: type, descriptorCount, stageFlags: 32 });
     const properties = call("vkGetPhysicalDeviceProperties2", { physicalDevice: PHYSICAL_DEVICE,
@@ -645,10 +645,10 @@ console.log("PASS: experimental descriptor limits and buffer addresses are isola
         pProperties: { sType: 1000059001, pNext: { sType: 54 } } }).pProperties.pNext;
     assert.equal(core_properties.maxInlineUniformBlockSize, properties.maxInlineUniformBlockSize);
     assert.equal(core_properties.maxDescriptorSetInlineUniformBlocks, properties.maxDescriptorSetInlineUniformBlocks);
-    const pBindings = Array.from({ length: properties.maxDescriptorSetInlineUniformBlocks + 1 },
+    const p_bindings = Array.from({ length: properties.maxDescriptorSetInlineUniformBlocks + 1 },
         (_, n) => inline(n, properties.maxInlineUniformBlockSize));
     reply = call("vkGetDescriptorSetLayoutSupport", { device, pSupport: { sType: 1000168001 },
-        pCreateInfo: { sType: 32, bindingCount: pBindings.length, pBindings } });
+        pCreateInfo: { sType: 32, bindingCount: p_bindings.length, pBindings: p_bindings } });
     assert.equal(reply.pSupport.supported, 1, "set layout support considers the total descriptor count");
 
     assert.equal(call("vkCreateDescriptorSetLayout", { device, pSetLayout: layout,
@@ -659,12 +659,12 @@ console.log("PASS: experimental descriptor limits and buffer addresses are isola
     assert.equal(call("vkAllocateDescriptorSets", { device, pDescriptorSets: [src, dst],
         pAllocateInfo: { sType: 34, descriptorPool: pool, descriptorSetCount: 2, pSetLayouts: [layout, layout] } }).ret, 0);
 
-    const pData = Uint8Array.from({ length: 8 }, (_, i) => i + 1);
+    const p_data = Uint8Array.from({ length: 8 }, (_, i) => i + 1);
     ring_write(encode(["vkUpdateDescriptorSets", { device, descriptorWriteCount: 1,
-        pDescriptorWrites: [{ sType: 35, dstSet: src, dstBinding: 4, dstArrayElement: 4, descriptorCount: pData.length,
-            descriptorType: type, pNext: { sType: 1000138002, dataSize: pData.length, pData } }],
+        pDescriptorWrites: [{ sType: 35, dstSet: src, dstBinding: 4, dstArrayElement: 4, descriptorCount: p_data.length,
+            descriptorType: type, pNext: { sType: 1000138002, dataSize: p_data.length, pData: p_data } }],
         descriptorCopyCount: 1, pDescriptorCopies: [{ sType: 36, srcSet: src, srcBinding: 4, srcArrayElement: 4,
-            dstSet: dst, dstBinding: 4, dstArrayElement: 4, descriptorCount: pData.length }] }]));
+            dstSet: dst, dstBinding: 4, dstArrayElement: 4, descriptorCount: p_data.length }] }]));
     const objects = gpu.venus.contexts.get(CTX).objects;
     assert.deepEqual(Array.from(objects.get(dst).descriptors.get(4 * 1024).bytes), [0, 0, 0, 0, 1, 2, 3, 4]);
     assert.deepEqual(Array.from(objects.get(dst).descriptors.get(9 * 1024).bytes), [5, 6, 7, 8, 0, 0, 0, 0]);
@@ -689,12 +689,12 @@ console.log("PASS: inline uniform block layout support, byte updates and copies"
     vk.experimental_depth_clamp = true;
     vk.experimental_null_descriptor = true;
     assert.equal(query().features.depthClamp, 1);
-    const { nullDescriptor, robustBufferAccess2, robustImageAccess2 } = query().pNext;
-    assert.deepEqual([nullDescriptor, robustBufferAccess2, robustImageAccess2], [1, 0, 0]);
-    const { robustStorageBufferAccessSizeAlignment, robustUniformBufferAccessSizeAlignment } =
+    const { nullDescriptor: null_descriptor, robustBufferAccess2: robust_buffer_access2, robustImageAccess2: robust_image_access2 } = query().pNext;
+    assert.deepEqual([null_descriptor, robust_buffer_access2, robust_image_access2], [1, 0, 0]);
+    const { robustStorageBufferAccessSizeAlignment: robust_storage_buffer_access_size_alignment, robustUniformBufferAccessSizeAlignment: robust_uniform_buffer_access_size_alignment } =
         call("vkGetPhysicalDeviceProperties2", { physicalDevice: PHYSICAL_DEVICE,
             pProperties: { sType: 1000059001, pNext: { sType: 1000286001 } } }).pProperties.pNext;
-    assert.deepEqual([Number(robustStorageBufferAccessSizeAlignment), Number(robustUniformBufferAccessSizeAlignment)], [4, 16]);
+    assert.deepEqual([Number(robust_storage_buffer_access_size_alignment), Number(robust_uniform_buffer_access_size_alignment)], [4, 16]);
     assert.equal(create({ depthClamp: 1 }), 0);
     ring_write(encode(["vkDestroyDevice", { device }]));
     vk.experimental_depth_clamp = false;
@@ -802,7 +802,7 @@ console.log("PASS: scoped and native BC formats, device creation and snapshot pr
         physicalDevice: PHYSICAL_DEVICE, format, type, tiling: 0, usage, flags: 0,
     }).ret;
     const original = vk.get_state();
-    const originalFormats = formats.map(query);
+    const original_formats = formats.map(query);
     assert.deepEqual(formats.map(format => storage(format)), formats.map(() => -11));
     for(const format of carriers) assert.equal(storage(format), -11);
     vk.experimental_native_storage_images = true;
@@ -811,13 +811,13 @@ console.log("PASS: scoped and native BC formats, device creation and snapshot pr
     assert.deepEqual([98, 99, 100].map(format => query(format) & 4), [4, 4, 0]);
     for(const format of [98, 99])
     {
-        const { pFormatProperties } = call("vkGetPhysicalDeviceFormatProperties2", { physicalDevice: PHYSICAL_DEVICE, format,
+        const { pFormatProperties: p_format_properties } = call("vkGetPhysicalDeviceFormatProperties2", { physicalDevice: PHYSICAL_DEVICE, format,
             pFormatProperties: { sType: 1000059002, pNext: { sType: 1000360000 } } });
-        assert.equal(pFormatProperties.pNext.optimalTilingFeatures, query(format));
-        assert.equal(pFormatProperties.pNext.linearTilingFeatures & 4, 0);
+        assert.equal(p_format_properties.pNext.optimalTilingFeatures, query(format));
+        assert.equal(p_format_properties.pNext.linearTilingFeatures & 4, 0);
     }
     vk.experimental_core14 = false;
-    assert.deepEqual(formats.map(query), originalFormats.map(value => value | 2));
+    assert.deepEqual(formats.map(query), original_formats.map(value => value | 2));
     assert.deepEqual(formats.map(format => storage(format)), formats.map(() => 0));
     for(const format of carriers) {
         assert.equal(storage(format), 0);
@@ -855,17 +855,17 @@ console.log("PASS: native extended storage format queries and snapshot profiles"
     vk.max_image_dimension_3d = dimensions;
     vk.experimental_linear_transfer = true;
     assert.equal(Number(query(37, 1, 1).maxResourceSize), 2 ** 31);
-    const linearFeatures = (format = 41) => call("vkGetPhysicalDeviceFormatProperties", {
+    const linear_features = (format = 41) => call("vkGetPhysicalDeviceFormatProperties", {
         physicalDevice: PHYSICAL_DEVICE, format,
     }).pFormatProperties.linearTilingFeatures;
-    assert.equal(linearFeatures(), 0);
-    assert.equal(linearFeatures(95), vk.experimental_core14 ? 0xc000 : 0);
-    assert.equal(linearFeatures(107), 0);
+    assert.equal(linear_features(), 0);
+    assert.equal(linear_features(95), vk.experimental_core14 ? 0xc000 : 0);
+    assert.equal(linear_features(107), 0);
     vk.experimental_core14 = true;
-    assert.equal(linearFeatures(), 0xc000);
+    assert.equal(linear_features(), 0xc000);
     assert.deepEqual(query(41, 1, 1), query(37, 1, 1));
-    assert.equal(linearFeatures(95), vk.experimental_core14 ? 0xc000 : 0);
-    assert.equal(linearFeatures(107), 0xc000);
+    assert.equal(linear_features(95), vk.experimental_core14 ? 0xc000 : 0);
+    assert.equal(linear_features(107), 0xc000);
     assert.deepEqual(query(107, 1, 1), query(37, 1, 1));
     vk.experimental_core14 = false;
     vk.experimental_linear_transfer = false;
@@ -1682,7 +1682,7 @@ console.log("PASS: transform feedback's commands and queries");
         enabledExtensionCount: 1, ppEnabledExtensionNames: ["VK_KHR_vulkan_memory_model"],
         pNext: { sType: 1000211000, vulkanMemoryModel: 1, vulkanMemoryModelDeviceScope: 1 },
     } }).ret, 0);
-    const shader = name => new Uint32Array(new Uint8Array(readFileSync(new URL("../glbridge/venus_p1/spirv/" + name + ".spv", import.meta.url))).buffer);
+    const shader = name => new Uint32Array(new Uint8Array(read_file_sync(new URL("../glbridge/venus_p1/spirv/" + name + ".spv", import.meta.url))).buffer);
     const control = shader("control");
     const pipeline = (device, pipeline, module, layout, pCode) => {
         assert.equal(call("vkCreateShaderModule", { device, pShaderModule: module,
@@ -1700,12 +1700,12 @@ console.log("PASS: transform feedback's commands and queries");
     const info = { sType: 14, imageType: 1, format: 37, extent: { width: 9, height: 3, depth: 1 },
         mipLevels: 1, arrayLayers: 1, samples: 1, tiling: 1, usage: 3 };
     const subresource = { sType: 1000338003, imageSubresource: { aspectMask: 1, mipLevel: 0, arrayLayer: 0 } };
-    const pLayout = { sType: 1000338002 };
+    const p_layout = { sType: 1000338002 };
     assert.equal(call("vkCreateImage", { device: DEVICE, pImage: linear, pCreateInfo: info }).ret, 0);
     const actual_layout = call("vkGetImageSubresourceLayout2", { device: DEVICE, image: linear,
-        pSubresource: subresource, pLayout }).pLayout.subresourceLayout;
+        pSubresource: subresource, pLayout: p_layout }).pLayout.subresourceLayout;
     const prospective_layout = call("vkGetDeviceImageSubresourceLayout", { device: DEVICE, pInfo: { sType: 1000470004,
-        pCreateInfo: info, pSubresource: subresource }, pLayout }).pLayout.subresourceLayout;
+        pCreateInfo: info, pSubresource: subresource }, pLayout: p_layout }).pLayout.subresourceLayout;
     assert.deepEqual(prospective_layout, actual_layout);
     assert.deepEqual(actual_layout, { offset: 0, size: 768, rowPitch: 256, arrayPitch: 768, depthPitch: 768 });
     const layered = 0x30a4;
@@ -1716,9 +1716,9 @@ console.log("PASS: transform feedback's commands and queries");
     assert.deepEqual(call("vkGetImageSubresourceLayout", { device: DEVICE, image: layered,
         pSubresource: mip_layer.imageSubresource }).pLayout, expected_layer);
     assert.deepEqual(call("vkGetImageSubresourceLayout2", { device: DEVICE, image: layered, pSubresource: mip_layer,
-        pLayout }).pLayout.subresourceLayout, expected_layer);
+        pLayout: p_layout }).pLayout.subresourceLayout, expected_layer);
     assert.deepEqual(call("vkGetDeviceImageSubresourceLayout", { device: DEVICE, pInfo: { sType: 1000470004,
-        pCreateInfo: layered_info, pSubresource: mip_layer }, pLayout }).pLayout.subresourceLayout, expected_layer);
+        pCreateInfo: layered_info, pSubresource: mip_layer }, pLayout: p_layout }).pLayout.subresourceLayout, expected_layer);
     ring_write(encode(["vkDestroyImage", { device: DEVICE, image: layered }]));
     const inline = { ...ordinary.pCreateInfos[0], stage: { ...ordinary.pCreateInfos[0].stage, module: 0,
         pNext: { sType: 16, pCode: control, codeSize: control.byteLength } } };
@@ -1771,7 +1771,7 @@ console.log("PASS: experimental serial compute pipeline rejection through the Ve
 {
     const { prepare_serial_compute, lower_bidirectional_stage_memory_model, lower_serial_stage_memory_model } =
         await import("../../src/graphics_adapters/virtio_gpu/venus_serial_compute.js");
-    const words = file => new Uint32Array(Uint8Array.from(readFileSync(
+    const words = file => new Uint32Array(Uint8Array.from(read_file_sync(
         new URL("../glbridge/venus_p3/spirv/" + file + ".spv", import.meta.url))).buffer);
     const mixed = words("device-mixed-memory.comp");
     const compute = () => prepare_serial_compute(new Uint8Array(mixed.buffer), "main", {}, 1);

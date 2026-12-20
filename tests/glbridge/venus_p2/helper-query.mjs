@@ -65,10 +65,10 @@ export async function helperQuery(context) {
         async ([stage, source]) => (await compileSpirv([{ stage, source }], check))[0].words));
     const fragmentCode = words[1];
     let queries = 0, demotes = 0;
-    for (let i = 5; i < fragmentCode.length; i += fragmentCode[i] >>> 16) {
+    for(let i = 5; i < fragmentCode.length; i += fragmentCode[i] >>> 16) {
         const opcode = fragmentCode[i] & 0xffff;
-        if (opcode === 5381) queries++;
-        if (opcode === 5380) demotes++;
+        if(opcode === 5381) queries++;
+        if(opcode === 5380) demotes++;
     }
     check(queries === 2 && demotes === 1, "Expected two guest helper queries and a genuine demote");
     const core = await fetch(new URL("./spirv/helper-query-vk13.spv", import.meta.url));
@@ -90,7 +90,7 @@ async function checkSingleTriangle(context, words, options) {
     const { counters, pixels, width } = await runShader(context, words, [3, 1, 0, 0], [3, 2], 8, options);
     context.check(counters.join() === "6,4", "Initial and post-demote atomics: " + counters);
     const expected = new Uint8Array(pixels.length);
-    for (let y = 0; y < 2; y++) expected.set([0, 255, 0, 255, 255, 255, 0, 255], (y * width + 1) * 4);
+    for(let y = 0; y < 2; y++) expected.set([0, 255, 0, 255, 255, 255, 0, 255], (y * width + 1) * 4);
     context.check(pixels.every((value, i) => value === expected[i]), "Helper derivatives at the scissor and demote edges: " + pixels);
     return { counters, activeRow: pixels.slice(0, width * 4) };
 }
@@ -132,7 +132,7 @@ async function runShader({ device, readBytes, check }, words, draw, scissor, cou
             ...(compound ? { experimental_cull_distances: true, null_descriptors: true,
                 robust_images: true, robust_fixed_buffers: true } : {}),
         }));
-        if (pipelineError) {
+        if(pipelineError) {
             batch.command(VX.END, []);
             await vx.submit(batch.finish(), { writeResponse() {} });
             const pipeline = vx.objects.get(3);
@@ -145,7 +145,7 @@ async function runShader({ device, readBytes, check }, words, draw, scissor, cou
         batch.command(VX.VIEW_CREATE, [5, 4, 1, 37, 1, 0, 1, 0, 1, 0, 0, 0, 0]);
         batch.command(VX.MEMORY_CREATE, [6, counterBytes, 0]);
         batch.command(VX.MEMORY_CREATE, [7, length, 0]);
-        if (indices) {
+        if(indices) {
             batch.command(VX.MEMORY_CREATE, [8, indices.byteLength, 0]);
             batch.command(VX.MEMORY_WRITE, [8, 0, 0, indices.byteLength], new Uint8Array(indices.buffer));
         }
@@ -153,7 +153,7 @@ async function runShader({ device, readBytes, check }, words, draw, scissor, cou
         batch.command(VX.BIND_PIPELINE, [3]);
         batch.command(VX.SET_BIND_GROUP, [0, 1, 0, 0, 7, 6, 0, 0, 0, counterBytes]);
         batch.command(VX.SET_SCISSOR, [0, 0, ...scissor]);
-        if (indices) batch.command(VX.SET_INDEX_BUFFER, [8, 0, 0, indices.byteLength, 0, 0]);
+        if(indices) batch.command(VX.SET_INDEX_BUFFER, [8, 0, 0, indices.byteLength, 0, 0]);
         batch.command(indices ? VX.DRAW_INDEXED : VX.DRAW, draw);
         batch.command(VX.END_PASS, []);
         batch.command(VX.COPY_BUFFER_IMAGE, [0, 7, 0, 0, 0, 0, 4, 1, 0, 0, 1, 0, 0, 0, width, height, 1]);
@@ -161,10 +161,10 @@ async function runShader({ device, readBytes, check }, words, draw, scissor, cou
         await vx.submit(batch.finish(), { writeResponse() {} });
         const base = vx.objects.get(3);
         const pipeline = compound ? base.nullVariants?.get("") || base : base;
-        if (!pipeline.gpu) {
+        if(!pipeline.gpu) {
             const lowered = [...vx.objects.get(2).translations.values()].find(t => t.wgsl?.includes("vx_bounded_helper"));
             const messages = (await lowered?.module.getCompilationInfo())?.messages;
-            if (messages?.length) throw new Error(messages.map(message => message.lineNum + ": " + message.message).join("\n"));
+            if(messages?.length) throw new Error(messages.map(message => message.lineNum + ": " + message.message).join("\n"));
         }
         check(pipeline.gpu && vx.errors === 0 && vx.stats.helperQueryDraws === draw[0] / 3 && !vx.warnings.length,
             "Bounded helper pipeline: " + (pipeline.error || vx.warnings.join(" ")));

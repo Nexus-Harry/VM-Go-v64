@@ -475,12 +475,12 @@ const CHAIN_FEATURES = [
 ];
 
 /** @return {!Object} Supported values for a chain struct, for query and device creation. */
-export function chain_features(sType, profile)
+export function chain_features(s_type, profile)
 {
     const values = {};
     for(const [types, fields, option] of CHAIN_FEATURES)
     {
-        if((!option || profile?.[option]) && types.includes(sType)) Object.assign(values, fields);
+        if((!option || profile?.[option]) && types.includes(s_type)) Object.assign(values, fields);
     }
     return values;
 }

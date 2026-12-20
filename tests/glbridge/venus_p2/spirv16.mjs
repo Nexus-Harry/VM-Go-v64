@@ -23,7 +23,7 @@ export async function spirv16({ device, readBytes, check }) {
     const bytes = (id, size) => readBytes(device, vx.memory(id).buffer, size);
     try {
         shaders.forEach((code, i) => batch.command(VX.SHADER_CREATE, [i + 1, code.length], code));
-        for (const [pipeline, buffer, constants] of [[4, 6, {}], [5, 7, { 0: 5 }]]) {
+        for(const [pipeline, buffer, constants] of [[4, 6, {}], [5, 7, { 0: 5 }]]) {
             memory(buffer, 48);
             batch.command(VX.PIPELINE_CREATE, [pipeline], json({ kind: "compute", singleton_subgroups: true,
                 stages: [stage(1, 32, constants)], set_count: 1, push_size: 0 }));
@@ -52,7 +52,7 @@ export async function spirv16({ device, readBytes, check }) {
         check(vx.stats.dispatches === 2 && vx.stats.draws === 1 && vx.errors === 0 && !vx.warnings.length,
             "SPIR-V 1.6 pipeline: " + vx.warnings.join(" "));
         const workgroups = [];
-        for (const [buffer, invocations] of [[6, 4], [7, 10]]) {
+        for(const [buffer, invocations] of [[6, 4], [7, 10]]) {
             const values = Array.from(new Uint32Array((await bytes(buffer, 48)).buffer));
             check(values.every((value, i) => value === (i < invocations ? 21 + i : 0)),
                 "LocalSizeId or GLSL.std.450 SAbs did not execute correctly: " + values);
@@ -61,8 +61,8 @@ export async function spirv16({ device, readBytes, check }) {
         const counters = Array.from(new Uint32Array((await bytes(11, 8)).buffer));
         check(counters.join() === "8,4", "Terminated fragment invocation performed an unexpected atomic: " + counters);
         const color = Array.from(await bytes(12, width * height * 4));
-        for (let y = 0; y < height; y++) {
-            for (let x = 0; x < width; x++) {
+        for(let y = 0; y < height; y++) {
+            for(let x = 0; x < width; x++) {
                 const pixel = color.slice((y * width + x) * 4, (y * width + x + 1) * 4);
                 const expected = x < 2 ? [0, 0, 0, 0] :
                     [255, Math.round(255 * (x + 0.5) / width), Math.round(255 * (y + 0.5) / height), 255];

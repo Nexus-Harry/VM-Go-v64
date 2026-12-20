@@ -90,10 +90,10 @@ function transfer_layout(image)
     let offset = 0;
     for(let mip = 0; mip < image.mips; mip++)
     {
-        const rowPitch = Math.max(1, image.width >> mip) * image.texel_bytes;
-        const depthPitch = rowPitch * Math.max(1, image.height >> mip);
-        const size = depthPitch * Math.max(1, image.depth >> mip);
-        levels.push({ offset, size, rowPitch, depthPitch, arrayPitch: size });
+        const row_pitch = Math.max(1, image.width >> mip) * image.texel_bytes;
+        const depth_pitch = row_pitch * Math.max(1, image.height >> mip);
+        const size = depth_pitch * Math.max(1, image.depth >> mip);
+        levels.push({ offset, size, rowPitch: row_pitch, depthPitch: depth_pitch, arrayPitch: size });
         offset += size * image.layers;
     }
     return { levels, size: offset };
@@ -320,9 +320,9 @@ function image_layout(info)
                 const width = info.extent.width >> Number(i > 0);
                 const height = info.extent.height >> Number(i > 0);
                 const texel = INFO.ycbcr_plane_bytes(info.format, aspect);
-                const rowPitch = align(width * texel, ALIGNMENT);
-                const size = rowPitch * height;
-                planes.push({ aspect, width, height, texel, offset, size, rowPitch, arrayPitch: size, depthPitch: size });
+                const row_pitch = align(width * texel, ALIGNMENT);
+                const size = row_pitch * height;
+                planes.push({ aspect, width, height, texel, offset, size, rowPitch: row_pitch, arrayPitch: size, depthPitch: size });
                 offset += size;
             }
             return { size: offset, planes };
@@ -332,10 +332,10 @@ function image_layout(info)
         const levels = [];
         for(let mip = 0; mip < info.mipLevels; mip++)
         {
-            const rowPitch = align(Math.max(1, info.extent.width >> mip) * texel, ALIGNMENT);
-            const depthPitch = rowPitch * Math.max(1, info.extent.height >> mip);
-            const size = depthPitch * Math.max(1, info.extent.depth >> mip);
-            levels.push({ offset, size, rowPitch, arrayPitch: size, depthPitch });
+            const row_pitch = align(Math.max(1, info.extent.width >> mip) * texel, ALIGNMENT);
+            const depth_pitch = row_pitch * Math.max(1, info.extent.height >> mip);
+            const size = depth_pitch * Math.max(1, info.extent.depth >> mip);
+            levels.push({ offset, size, rowPitch: row_pitch, arrayPitch: size, depthPitch: depth_pitch });
             offset += size * info.arrayLayers;
         }
         // Keep the layout format of single-subresource images saved by older versions.

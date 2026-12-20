@@ -29,10 +29,10 @@ async function gpuTimestamps({ device, readBytes, check })
             // Cross the query-set capacity and reuse slots across submissions.
             const count = 72;
             vx.createMemory(2, count * 8);
-            for (let i = 0; i < count; i++)
+            for(let i = 0; i < count; i++)
             {
                 vx.writeTimestamp([2, i, 1]);
-                if (i % 8 === 7) vx.flushEncoder();
+                if(i % 8 === 7) vx.flushEncoder();
             }
             const reused = new BigUint64Array((await readBytes(device, vx.memory(2).buffer, count * 8)).buffer);
             const failed = reused.findIndex((tick, i) => tick === 0n || (i && tick < reused[i - 1]));

@@ -2265,14 +2265,14 @@ async function run_device_scope_cts()
         {
             const feature = name.includes(".tess_") ? "tessellationShader" : name.endsWith(".primitive_discard") ? "shaderCullDistance" : null;
             if(feature && block?.includes('<Result StatusCode="NotSupported">Requested core feature is not supported: ' +
-                feature + ' at vktTestCase.cpp:1499</Result>')) return "NotSupported";
+                feature + " at vktTestCase.cpp:1499</Result>")) return "NotSupported";
         }
         if(cts_suite === "core14-query-discard")
         {
             const reason = name.endsWith("_dynamic") ? "extendedDynamicState3AlphaToCoverageEnable not supported at vktQueryPoolDiscardTests.cpp:484" :
                 name.includes(".precise.") ? "occlusionQueryPrecise not supported at vktQueryPoolDiscardTests.cpp:488" :
                 name.includes(".early.") ? "earlyFragmentSampleMaskTestBeforeSampleCounting not supported at vktQueryPoolDiscardTests.cpp:493" : null;
-            if(reason && block?.includes('<Result StatusCode="NotSupported">' + reason + '</Result>')) return "NotSupported";
+            if(reason && block?.includes('<Result StatusCode="NotSupported">' + reason + "</Result>")) return "NotSupported";
         }
         if(cts_suite === "core14-mixed-bitcount" && /-base_[sv](8|16)[iu]$/.test(name) &&
             block?.includes('<Result StatusCode="NotSupported">VK_KHR_maintenance9 is not supported at vktTestCase.cpp:1395</Result>'))
@@ -2329,7 +2329,7 @@ async function run_device_scope_cts()
             name.includes(".dynamic_rendering.") && !name.includes(".multisample_resolve."))
         {
             const site = name.includes(".multisample.") ? "vktRenderPassMultisampleTests.cpp:2389" : "vktRenderPassTests.cpp:5636";
-            if(block?.includes('<Result StatusCode="NotSupported">dynamicRenderingLocalReadMultisampledAttachments not supported at ' + site + '</Result>'))
+            if(block?.includes('<Result StatusCode="NotSupported">dynamicRenderingLocalReadMultisampledAttachments not supported at ' + site + "</Result>"))
                 return "NotSupported";
         }
         if(cts_suite === "core14-stencil-absent" && name.endsWith(".d16_unorm_s8_uint") &&
@@ -2350,14 +2350,14 @@ async function run_device_scope_cts()
         if(cts_suite === "core14-robust-draw")
         {
             const reason = robust_draw_unsupported(name);
-            if(reason && block?.includes('<Result StatusCode="NotSupported">' + reason + '</Result>')) return "NotSupported";
+            if(reason && block?.includes('<Result StatusCode="NotSupported">' + reason + "</Result>")) return "NotSupported";
         }
         if(cts_suite === "core14-large-host" && name.includes("_d32_sfloat_"))
         {
             const reason = name.includes(".memory_to_image_") ?
                 "Image format not supported. at vktImageHostImageCopyTests.cpp:1318" :
                 "Format feature host image transfer not supported for optimal tiling. at vktImageHostImageCopyTests.cpp:1340";
-            if(block?.includes('<Result StatusCode="NotSupported">' + reason + '</Result>')) return "NotSupported";
+            if(block?.includes('<Result StatusCode="NotSupported">' + reason + "</Result>")) return "NotSupported";
         }
         // The solid-color cases require linear filtering, unavailable on these R32 formats.
         if(cts_suite === "core14-exact-sampling" && /\.r32_(sfloat|uint|sint)\.solid_color\./.test(name) &&

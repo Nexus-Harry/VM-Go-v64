@@ -38,7 +38,7 @@ export async function runtime_fingerprint(root, media, wasm, releaseBuild, memor
     for(const file of media)
     {
         const hash = createHash("sha256");
-        for await(const chunk of fs.createReadStream(file, { highWaterMark: 4 * 1024 * 1024 })) hash.update(chunk);
+        for await (const chunk of fs.createReadStream(file, { highWaterMark: 4 * 1024 * 1024 })) hash.update(chunk);
         digest.update(hash.digest());
     }
     return digest.digest("hex");

@@ -21,7 +21,7 @@ void main() { color = vec4(0, 1, 0, 1); }` },
     const json = value => new TextEncoder().encode(JSON.stringify(value));
     try {
         const stream = new GXWriter(VX_MAGIC);
-        for (const [i, { words }] of modules.entries()) {
+        for(const [i, { words }] of modules.entries()) {
             stream.command(VX.SHADER_CREATE, [i + 1, words.byteLength],
                 new Uint8Array(words.buffer, words.byteOffset, words.byteLength));
         }
@@ -38,7 +38,7 @@ void main() { color = vec4(0, 1, 0, 1); }` },
         stream.command(VX.VIEW_CREATE, [5, 4, 1, 37, 1, 0, 1, 0, 1, 0, 0, 0, 0]);
         stream.command(VX.MEMORY_CREATE, [6, 3 * 256, 0]);
         const widths = [[Uint8Array, 1000265000], [Uint16Array, 0], [Uint32Array, 1]];
-        for (const [i, [array, type]] of widths.entries()) {
+        for(const [i, [array, type]] of widths.entries()) {
             const cut = 2 ** (array.BYTES_PER_ELEMENT * 8) - 1;
             const indices = new array([cut, 0, 1, cut, 2, 3, cut, cut]);
             stream.command(VX.MEMORY_CREATE, [7 + i, indices.byteLength, 0]);
@@ -63,7 +63,7 @@ void main() { color = vec4(0, 1, 0, 1); }` },
         const args = Uint32Array.of(4, 1, 0, 0, 8, 1, 0, 0, 0);
         stream.command(VX.MEMORY_CREATE, [14, args.byteLength, 0]);
         stream.command(VX.MEMORY_WRITE, [14, 0, 0, args.byteLength], new Uint8Array(args.buffer));
-        for (const topology of [1, 2]) {
+        for(const topology of [1, 2]) {
             stream.command(VX.BEGIN_PASS, [], json({ colors: [{ view: 5, load: 1, store: 0, clear: [0, 0, 0, 0] }],
                 depth: { view: 12, load: 1, clear_depth: 1, store: 0, stencil_load: 1, clear_stencil: 0, stencil_store: 0 },
                 width: 8, height: 8 }));
@@ -73,7 +73,7 @@ void main() { color = vec4(0, 1, 0, 1); }` },
             stream.command(VX.SET_DYNAMIC_STATE, [1000267010, 1]);
             stream.command(VX.SET_DYNAMIC_STATE, [1000267011, 1, 0, 2, 0, 7]);
             stream.command(VX.SET_DYNAMIC_STATE, [1000267011, 2, 0, 0, 0, 0]);
-            if (topology === 2) stream.command(VX.SET_INDEX_BUFFER, [7, 0, 0, 8, 0, 1000265000]);
+            if(topology === 2) stream.command(VX.SET_INDEX_BUFFER, [7, 0, 0, 8, 0, 1000265000]);
             stream.command(VX.DRAW_INDIRECT, [14, topology === 1 ? 0 : 16, 0, 1, 0, topology - 1]);
             stream.command(VX.END_PASS, []);
             stream.command(VX.COPY_BUFFER_IMAGE, [0, 13, (topology - 1) * 64, 0, 0, 0, 11, 4, 0, 0, 1, 0, 0, 0, 8, 8, 1]);
@@ -84,15 +84,15 @@ void main() { color = vec4(0, 1, 0, 1); }` },
         const bytes = await readBytes(device, vx.memory(6).buffer, 3 * 256);
         const expected = "1,2 2,2 3,2 4,2 5,2 1,5 2,5 3,5 4,5 5,5";
         const stencil = await readBytes(device, vx.memory(13).buffer, 128);
-        for (let i = 0; i < stencil.length; i++) {
+        for(let i = 0; i < stencil.length; i++) {
             const x = i % 8, y = (i >> 3) % 8;
             const value = (y === 2 || y === 5) && x >= 1 && x <= 5 ? 0x3c : 0;
             check(stencil[i] === value, `indirect line stencil byte ${i}: ${stencil[i]} != ${value}`);
         }
         const pixels = widths.map(([array], i) => {
             const covered = [];
-            for (let p = 0; p < 64; p++) {
-                if (bytes[i * 256 + p * 4 + 1]) covered.push(`${p % 8},${p >> 3}`);
+            for(let p = 0; p < 64; p++) {
+                if(bytes[i * 256 + p * 4 + 1]) covered.push(`${p % 8},${p >> 3}`);
             }
             check(covered.join(" ") === expected, `${array.BYTES_PER_ELEMENT * 8}-bit line strip coverage: ${covered}`);
             return covered.length;

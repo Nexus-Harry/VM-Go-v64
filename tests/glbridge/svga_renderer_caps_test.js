@@ -11,7 +11,7 @@ const {createSVGARenderer}=require("../../src/browser/glbridge/svga_renderer.js"
                 this.device={features:new Set(enabled?["texture-compression-bc"]:[]),
                     limits:{maxBufferSize:enabled?2**30:2**28}};
             }
-            async submit(){this.submits++;if(!this.device) await this.initialize();}
+            async submit(){this.submits++;if (!this.device) await this.initialize();}
             async checkpointIdle(){}
             async resetForReplay(){}
         }

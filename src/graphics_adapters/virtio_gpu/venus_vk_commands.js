@@ -681,7 +681,7 @@ function bind_descriptor_state(vk, ctx, cb, point, group, set, dynamic, inline_u
     cb.sets[point].set(group, storage);
     if(addresses)
     {
-        const sets = point ? (cb.address_sets ??= new Map()) : (cb.graphics_address_sets ??= new Map());
+        const sets = point ? (cb.address_sets ?? (cb.address_sets = new Map())) : (cb.graphics_address_sets ?? (cb.graphics_address_sets = new Map()));
         sets.set(group, addresses);
     }
 }
@@ -737,13 +737,13 @@ export function translate(vk, ctx, commands, state)
             for(const plane of backing.planes) transfer(plane, plane.aspect, 0, 0, 1, plane.width, plane.height, plane.texel);
             return;
         }
-        const { aspectMask = 1, baseMipLevel = 0, levelCount = img.mips, baseArrayLayer = 0, layerCount = img.layers } = range;
-        const mips = levelCount === REMAINING ? img.mips - baseMipLevel : levelCount;
-        const layers = layerCount === REMAINING ? img.layers - baseArrayLayer : layerCount;
-        for(let mip = baseMipLevel; mip < baseMipLevel + mips; mip++)
+        const { aspectMask: aspect_mask = 1, baseMipLevel: base_mip_level = 0, levelCount: level_count = img.mips, baseArrayLayer: base_array_layer = 0, layerCount: layer_count = img.layers } = range;
+        const mips = level_count === REMAINING ? img.mips - base_mip_level : level_count;
+        const layers = layer_count === REMAINING ? img.layers - base_array_layer : layer_count;
+        for(let mip = base_mip_level; mip < base_mip_level + mips; mip++)
         {
-            const layout = subresource_layout(backing, aspectMask, mip, baseArrayLayer);
-            transfer(layout, aspectMask, mip, baseArrayLayer, layers, Math.max(1, img.width >> mip),
+            const layout = subresource_layout(backing, aspect_mask, mip, base_array_layer);
+            transfer(layout, aspect_mask, mip, base_array_layer, layers, Math.max(1, img.width >> mip),
                 Math.max(1, img.height >> mip), img.texel_bytes);
         }
     };

@@ -48,12 +48,12 @@ void main() {
     try {
         const batch = new GXWriter(VX_MAGIC);
         const json = value => new TextEncoder().encode(JSON.stringify(value));
-        for (const [index, words] of modules.entries()) batch.command(VX.SHADER_CREATE, [index + 1, words.byteLength],
+        for(const [index, words] of modules.entries()) batch.command(VX.SHADER_CREATE, [index + 1, words.byteLength],
             new Uint8Array(words.buffer, words.byteOffset, words.byteLength));
         const texture = 8, view = 9;
         batch.command(VX.TEXTURE_CREATE, [texture, 37, 1, width, height, 1, 1, 1, 1, 0x13, 0]);
         batch.command(VX.VIEW_CREATE, [view, texture, 1, 37, 1, 0, 1, 0, 1, 0, 0, 0, 0]);
-        for (const [i, [shader, topology, vertices]] of [[1, 3, 24], [2, 3, 24], [4, 4, 4]].entries()) {
+        for(const [i, [shader, topology, vertices]] of [[1, 3, 24], [2, 3, 24], [4, 4, 4]].entries()) {
             const pipeline = 5 + i, readback = 10 + i;
             batch.command(VX.PIPELINE_CREATE, [pipeline], json({ kind: "graphics", experimental_cull_distances: i > 0,
                 stages: [{ shader, stage: 1, entry: "main", constants: {} }, { shader: 3, stage: 16, entry: "main", constants: {} }],
@@ -73,30 +73,30 @@ void main() {
         check([5, 6, 7].every(id => vx.objects.get(id)?.gpu) && !vx.errors && !vx.warnings.length &&
             vx.stats.draws === 3 && vx.stats.cullDistanceDraws === 2, "Cull distance draw: " + vx.warnings.join(" "));
         const coverage = [];
-        for (const i of [0, 1]) {
+        for(const i of [0, 1]) {
             const pixels = await readBytes(device, vx.memory(10 + i).buffer, size);
             const tileCoverage = [0, 0, 0, 0];
-            for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+            for(let y = 0; y < height; y++) for(let x = 0; x < width; x++) {
                 const offset = (y * width + x) * 4, tile = x >> 2;
                 const kept = i === 0 || (tile & 1) === 1;
                 const expected = kept ? [5 + tile * 40, 80, 100 + tile, 255] : [0, 0, 0, 0];
                 const actual = pixels.subarray(offset, offset + 4);
                 check(actual.every((value, channel) => value === expected[channel]),
                     `Cull distance result in draw ${i} at ${x},${y}: ${actual} expected ${expected}`);
-                if (actual[3] === 255) tileCoverage[tile]++;
+                if(actual[3] === 255) tileCoverage[tile]++;
             }
             coverage.push(tileCoverage);
         }
         let stripCoverage = 0;
         const stripPixels = await readBytes(device, vx.memory(12).buffer, size);
-        for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+        for(let y = 0; y < height; y++) for(let x = 0; x < width; x++) {
             const offset = (y * width + x) * 4;
             const kept = (x + 0.5) / width + (y + 0.5) / height > 1;
             const expected = kept ? [45, 80, 101, 255] : [0, 0, 0, 0];
             const actual = stripPixels.subarray(offset, offset + 4);
             check(actual.every((value, channel) => value === expected[channel]),
                 `Strip cull result at ${x},${y}: ${actual} expected ${expected}`);
-            if (actual[3] === 255) stripCoverage++;
+            if(actual[3] === 255) stripCoverage++;
         }
         return { mode: "emulated", evidence: { activePlanes: [0, 7], size: [width, height], coverage,
             stripCoverage, mixedDistancesAndZeroKeptWhole: true } };

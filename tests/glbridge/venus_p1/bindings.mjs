@@ -16,7 +16,7 @@ const vxHostUniformCount = 12;
 
 function checkedValues(actual, expected, check, label) {
     check(actual.length === expected.length, `${label}: expected ${expected.length} values, got ${actual.length}`);
-    for (const [i, value] of actual.entries()) {
+    for(const [i, value] of actual.entries()) {
         check(value === expected[i], `${label}[${i}]: expected ${expected[i]}, got ${value}`);
     }
     return actual;
@@ -67,11 +67,11 @@ async function sevenSetsPush256({ device, adapter, readBytes, check }, logicalSt
         maxBindGroups: limits.maxBindGroups, uniformSlots, spillSlots, availableStorage, adapterStorage,
         logicalStorageBuffers, requiredStorage,
     };
-    if (limits.maxBindGroups < 4) {
+    if(limits.maxBindGroups < 4) {
         return { mode: "blocked", evidence,
             reason: "This Vulkan set remap requires four WebGPU bind groups." };
     }
-    if (requiredStorage > availableStorage) {
+    if(requiredStorage > availableStorage) {
         const validation = await storagePressureError(device, check, requiredStorage);
         return { mode: "blocked", evidence: { ...evidence, validation },
             reason: `The spill strategy needs ${requiredStorage} fragment storage bindings, device limit ${availableStorage}, adapter limit ${adapterStorage}.` };
@@ -104,7 +104,7 @@ async function sevenSetsPush256({ device, adapter, readBytes, check }, logicalSt
         const buffer = initializedBuffer(device, usage, [firstWords[i], 0, 0, 0]);
         buffers.push(buffer);
         groupEntries[group].push({ binding: slot, resource: { buffer } });
-        if (set === 6) {
+        if(set === 6) {
             const replacement = initializedBuffer(device, usage, [secondWords[i], 0, 0, 0]);
             buffers.push(replacement);
             changedEntries.set(slot, { buffer: replacement });
@@ -112,7 +112,7 @@ async function sevenSetsPush256({ device, adapter, readBytes, check }, logicalSt
         return `@group(${group}) @binding(${slot}) var<${uniform ? "uniform" : "storage, read"}> d${i}: vec4u;`;
     });
     const storageWords = Array.from({ length: logicalStorageBuffers }, (_, i) => 800 + i);
-    for (const [i, word] of storageWords.entries()) {
+    for(const [i, word] of storageWords.entries()) {
         const slot = 16 + i * 2;
         const buffer = initializedBuffer(device, GPUBufferUsage.STORAGE, [word, 0, 0, 0]);
         buffers.push(buffer);
@@ -284,7 +284,7 @@ async function arrayLayers2048({ device, adapter, readBytes, check }) {
         maxSampledTexturesPerShaderStage, hostSampledBindingsPerFullView: shards,
         maxFullViewsPerStage: Math.floor(maxSampledTexturesPerShaderStage / shards),
     };
-    if (shards > maxSampledTexturesPerShaderStage) {
+    if(shards > maxSampledTexturesPerShaderStage) {
         return { mode: "blocked", evidence,
             reason: "The full logical view needs one sampled texture binding per backing texture, above the device's stage limit." };
     }
@@ -303,7 +303,7 @@ async function arrayLayers2048({ device, adapter, readBytes, check }) {
     const afterCopy = layers.map((_, i) => srcColor(i));
     const attachmentColors = [[219, 7, 45, 255], [40, 237, 61, 255], [189, 77, 241, 255]];
     const afterDraw = afterCopy.slice();
-    for (const [i, layer] of updatedLayers.entries()) afterDraw[layers.indexOf(layer)] = attachmentColors[i];
+    for(const [i, layer] of updatedLayers.entries()) afterDraw[layers.indexOf(layer)] = attachmentColors[i];
     const fullView = layerSlices(dst, layersPerTexture, 0, logicalLayers);
     const acrossSeam = layerSlices(dst, layersPerTexture, 255, 2);
     const pointSampler = device.createSampler();
@@ -335,16 +335,16 @@ async function arrayLayers2048({ device, adapter, readBytes, check }) {
     const encoder = device.createCommandEncoder();
     const copies = [];
     let colorIndex = 0;
-    for (const [srcBase, dstBase, count] of ranges) {
-        for (const { texture, start, length } of layerSlices(src, layersPerTexture, srcBase, count)) {
-            for (let layer = 0; layer < length; layer++) {
+    for(const [srcBase, dstBase, count] of ranges) {
+        for(const { texture, start, length } of layerSlices(src, layersPerTexture, srcBase, count)) {
+            for(let layer = 0; layer < length; layer++) {
                 writeRGBA(device, texture, [0, 0, start + layer], 1, srcColor(colorIndex++));
             }
         }
         let remaining = count;
         let from = srcBase;
         let to = dstBase;
-        while (remaining) {
+        while(remaining) {
             const [source] = layerSlices(src, layersPerTexture, from, remaining);
             const [destination] = layerSlices(dst, layersPerTexture, to, remaining);
             const length = Math.min(source.length, destination.length);
@@ -357,7 +357,7 @@ async function arrayLayers2048({ device, adapter, readBytes, check }) {
         }
     }
     before.encode(encoder);
-    for (const [i, layer] of updatedLayers.entries()) {
+    for(const [i, layer] of updatedLayers.entries()) {
         const [{ texture, start }] = layerSlices(dst, layersPerTexture, layer, 1);
         const view = texture.createView({ dimension: "2d", baseArrayLayer: start, arrayLayerCount: 1 });
         const pass = encoder.beginRenderPass({ colorAttachments: [{ view, loadOp: "load", storeOp: "store" }] });
@@ -368,8 +368,8 @@ async function arrayLayers2048({ device, adapter, readBytes, check }) {
     after.encode(encoder);
     narrow.encode(encoder);
     let offset = 0;
-    for (const [, base, count] of ranges) {
-        for (const { texture, start, length } of layerSlices(dst, layersPerTexture, base, count)) {
+    for(const [, base, count] of ranges) {
+        for(const { texture, start, length } of layerSlices(dst, layersPerTexture, base, count)) {
             encoder.copyTextureToBuffer({ texture, origin: [0, 0, start] },
                 { buffer: copyback, offset, bytesPerRow: imagePitch, rowsPerImage: 1 }, [1, 1, length]);
             offset += imagePitch * length;
@@ -437,7 +437,7 @@ async function runtimeDescriptorIndexing({ device, readBytes, check }) {
             ["storageTexels", "array<u32>", "<storage, read_write>", { buffer: storageTexels }],
         ];
         const slots = 2 + i * element.length;
-        for (const [j, [name, type, space, resource]] of element.entries()) {
+        for(const [j, [name, type, space, resource]] of element.entries()) {
             const binding = slots + j;
             declarations.push(`@group(0) @binding(${binding}) var${space} ${name}${i}: ${type};`);
             entries.push({ binding, resource });
@@ -477,7 +477,7 @@ async function runtimeDescriptorIndexing({ device, readBytes, check }) {
 
     const observations = [];
     try {
-        for (const selected of selections) {
+        for(const selected of selections) {
             const d = descriptors[selected];
             const expected = [selected, d.uniform, d.rgba[d.addressModeU === "repeat" ? 0 : 1],
                 d.storage[0], d.storage[1], d.uniformTexels[1], d.storageTexels[1]];
@@ -491,7 +491,7 @@ async function runtimeDescriptorIndexing({ device, readBytes, check }) {
             pass.setBindGroup(0, group);
             pass.dispatchWorkgroups(1);
             pass.end();
-            for (const [i, { storageImage }] of resources.entries()) {
+            for(const [i, { storageImage }] of resources.entries()) {
                 encoder.copyTextureToBuffer({ texture: storageImage }, { buffer: copiedImages, offset: i * 4 }, [1, 1, 1]);
             }
             device.queue.submit([encoder.finish()]);
@@ -501,7 +501,7 @@ async function runtimeDescriptorIndexing({ device, readBytes, check }) {
                 descriptors.map(({ image }) => image), check, "storage image writes");
             const storage = [];
             const storageTexels = [];
-            for (const [i, resource] of resources.entries()) {
+            for(const [i, resource] of resources.entries()) {
                 storage.push(checkedValues(uints(await readBytes(device, resource.storage, resource.storage.size)),
                     descriptors[i].storage, check, `storage buffer ${i}`));
                 storageTexels.push(checkedValues(uints(await readBytes(device, resource.storageTexels, resource.storageTexels.size)),

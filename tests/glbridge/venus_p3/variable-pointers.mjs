@@ -16,19 +16,19 @@ export function shaderWords(kind) {
     op(72, 15, 0, 35, 0);    // member byte offset
     op(71, 18, 34, 0);       // descriptor set
     op(71, 18, 33, 0);       // binding
-    if (shared) op(71, 46, 11, 29); // LocalInvocationIndex
+    if(shared) op(71, 46, 11, 29); // LocalInvocationIndex
     op(19, 1);
     op(21, 2, 32, 0);
     op(20, 3);
     op(33, 4, 1);
-    for (const [i, value] of [0, 1, 2, 3, 4, 17, 88, 99, 0xffffffff].entries())
+    for(const [i, value] of [0, 1, 2, 3, 4, 17, 88, 99, 0xffffffff].entries())
         op(43, 2, 5 + i, value);
     op(28, 14, 2, 9);        // u32[4]
     op(30, 15, 14);
     op(32, 16, 12, 15);      // storage block pointer
     op(32, 17, 12, 2);       // storage u32 pointer
     op(59, 16, 18, 12);
-    if (shared) {
+    if(shared) {
         op(32, 41, 1, 2);
         op(32, 42, 4, 14);
         op(32, 43, 4, 2);
@@ -36,7 +36,7 @@ export function shaderWords(kind) {
         op(59, 41, 46, 1);
         op(59, 42, 47, 4);
         op(59, 42, 48, 4);
-        if (slot) {
+        if(slot) {
             op(32, 49, 6, 43); // Private pointer to a Workgroup pointer
             op(59, 49, 50, 6);
             op(46, 43, 51);
@@ -56,7 +56,7 @@ export function shaderWords(kind) {
         op(65, 43, 29, 48, 27);
         op(169, 43, 30, 22, 29, 28);
         op(65, 17, 32, 18, 5, 21);
-        if (slot) {
+        if(slot) {
             op(62, 50, 30);
             op(61, 43, 52, 50);
             op(62, 50, 51);
@@ -64,7 +64,7 @@ export function shaderWords(kind) {
             op(402, 3, 54, 52, 53);
             op(169, 2, 55, 54, 10, 11);
             op(62, 32, 55);
-        } else if (kind === "workgroup-copy") {
+        } else if(kind === "workgroup-copy") {
             op(63, 32, 30, 2, 4, 2, 4); // CopyMemory, both operands aligned
             op(401, 3, 33, 30, 29); // selected the second array?
             op(402, 3, 34, 30, 25); // distinct from our own slot?
@@ -85,7 +85,7 @@ export function shaderWords(kind) {
     op(248, 20);
     op(65, 17, 21, 18, 5, 5);
     op(61, 2, 22, 21);
-    if (kind === "loop") {
+    if(kind === "loop") {
         op(65, 17, 23, 18, 5, 6);
         op(65, 17, 24, 18, 5, 7);
         op(249, 25);
@@ -147,7 +147,7 @@ async function pointers({ device, check, readBytes }) {
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
     try {
         const results = [];
-        for (const [kind, samples] of [
+        for(const [kind, samples] of [
             ["branch", [[17, [17, 21, 30, 99]], [18, [18, 20, 88, 41]]]],
             ["loop", [[0, [0, 20, 88, 40]], [1, [1, 88, 32, 40]], [3, [3, 88, 35, 40]]]],
             ["workgroup", [[0, [18, 17, 30, 40]]]],
@@ -162,7 +162,7 @@ async function pointers({ device, check, readBytes }) {
             const group = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
                 { binding: 0, resource: { buffer: data } },
             ] });
-            for (const [input, expected] of samples) {
+            for(const [input, expected] of samples) {
                 device.queue.writeBuffer(data, 0, Uint32Array.of(input, 20, 30, 40));
                 const encoder = device.createCommandEncoder();
                 const pass = encoder.beginComputePass();
@@ -195,10 +195,10 @@ function fragmentPointerShader(atomic) {
     op(71, 9, 2);                   // Block
     op(72, 9, 0, 35, 0);            // header
     op(72, 9, 1, 35, 16);           // padded runtime tail
-    for (const [binding, variable] of [16, 17].entries()) {
+    for(const [binding, variable] of [16, 17].entries()) {
         op(71, variable, 34, 0);
         op(71, variable, 33, binding);
-        if (!atomic) op(71, variable, 24); // NonWritable
+        if(!atomic) op(71, variable, 24); // NonWritable
     }
     op(71, 18, 30, 0);              // Location
     op(19, 1);                      // void
@@ -207,11 +207,11 @@ function fragmentPointerShader(atomic) {
     op(33, 4, 1);
     op(43, 2, 5, 0);
     op(43, 2, 6, 16);
-    if (atomic) {
+    if(atomic) {
         op(43, 2, 14, 1);           // Device scope
         op(43, 2, 15, 3);           // atomic increment delta
         op(43, 2, 32, 256);
-        if (atomic === "compare-exchange") {
+        if(atomic === "compare-exchange") {
             op(43, 2, 19, 7);       // desired header
             op(43, 2, 37, 10);      // expected header
             words[3] = 38;
@@ -236,9 +236,9 @@ function fragmentPointerShader(atomic) {
     op(169, 10, 25, 24, 16, 17);    // select either block
     op(68, 2, 26, 25, 1);           // OpArrayLength
     op(65, 11, 27, 25, 5);
-    if (atomic === "compare-exchange") {
+    if(atomic === "compare-exchange") {
         op(230, 2, 33, 27, 14, 5, 5, 19, 37);
-    } else if (atomic) {
+    } else if(atomic) {
         op(234, 2, 33, 27, 14, 5, 15); // OpAtomicIAdd, relaxed, selected header
         op(227, 2, 34, 27, 14, 5);     // OpAtomicLoad
         op(228, 27, 14, 5, 34);        // OpAtomicStore
@@ -247,7 +247,7 @@ function fragmentPointerShader(atomic) {
     op(61, 2, 29, 28);
     op(132, 2, 31, 29, 6);
     op(128, 2, 30, 26, 31);
-    if (atomic) {
+    if(atomic) {
         op(132, 2, 35, 33, 32);
         op(128, 2, 36, 30, 35);
         op(62, 18, 36);
@@ -285,7 +285,7 @@ async function fragmentPointers({ device, check, readBytes }, atomic = false) {
             { binding: 0, resource: { buffer: a } }, { binding: 2, resource: { buffer: b } },
         ] });
         device.queue.writeBuffer(b, 0, new Uint32Array([10]));
-        for (const value of [0, 1]) {
+        for(const value of [0, 1]) {
             device.queue.writeBuffer(a, 0, new Uint32Array([value]));
             const encoder = device.createCommandEncoder();
             const pass = encoder.beginRenderPass({ colorAttachments: [{ view: image.createView(), loadOp: "clear", storeOp: "store" }] });
