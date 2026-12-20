@@ -53,6 +53,7 @@ def read_qpa(stream):
 
 def audit(dirs):
     counts, reasons, files, repeated = Counter(), {}, [], {}
+    wsi = {}
     common = None
     passed = set()
     for index, folder in enumerate(dirs):
@@ -93,6 +94,8 @@ def audit(dirs):
                     if index:
                         continue
                 counts[status] += 1
+                if name.startswith("dEQP-VK.wsi."):
+                    wsi.setdefault(name.split(".")[2], Counter())[status] += 1
                 if reason:
                     row = reasons.setdefault(reason, {"count": 0, "firstCase": name})
                     row["count"] += 1
@@ -104,7 +107,7 @@ def audit(dirs):
         files.append({"fraction": index, "sha256": sha256(qpa.read_bytes()).hexdigest()})
     if not dirs or passed != required:
         raise ValueError("required cases absent from QPA")
-    return {"counts": dict(counts), "fractions": files, "reasons": reasons,
+    return {"wsi": wsi, "counts": dict(counts), "fractions": files, "reasons": reasons,
             "configurationSha256": run["configurationSha256"], "runtimeSha256": run["runtimeSha256"],
             "binarySha256": run["binarySha256"], "requiredSha256": run["requiredSha256"],
             "requiredPassed": len(passed)}

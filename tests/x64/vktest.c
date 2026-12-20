@@ -56,7 +56,7 @@ static VkDriverId driver_id;
 static VkDevice device;
 static VkQueue queue;
 static VkCommandPool pool;
-static int dynamic_rendering;
+static int dynamic_rendering, wsi_probe;
 /** flat_pipeline's for dynamic rendering: VkPipelineRenderingCreateInfo, no render pass */
 static const void *flat_next;
 static VkPolygonMode flat_polygon = VK_POLYGON_MODE_FILL;
@@ -121,6 +121,12 @@ static int setup(void)
 {
     VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "vktest", .apiVersion = requested_api };
     VkInstanceCreateInfo info = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
+    const char *surface_extensions[] = { "VK_KHR_surface", "VK_EXT_headless_surface" };
+    if(wsi_probe)
+    {
+        info.enabledExtensionCount = 2;
+        info.ppEnabledExtensionNames = surface_extensions;
+    }
     CHECK(vkCreateInstance(&info, 0, &instance));
     uint32_t count = 1;
     VkResult r = vkEnumeratePhysicalDevices(instance, &count, &physical);
@@ -196,7 +202,7 @@ static int setup(void)
     }
 
     // Promoted features still have to be explicitly enabled on the device.
-    const char *enabled[10];
+    const char *enabled[11];
     uint32_t enabled_count = 0;
     void *chain = 0;
     VkPhysicalDeviceDynamicRenderingFeatures dynamic_features = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES };
@@ -398,6 +404,7 @@ static int setup(void)
         printf("VKTEST shaderStorageImageExtendedFormats unavailable\n");
         return 1;
     }
+    if(wsi_probe) enabled[enabled_count++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     VkDeviceCreateInfo device_info = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .queueCreateInfoCount = transfer_family ? 2 : 1, .pQueueCreateInfos = queue_info,
         .pNext = chain, .enabledExtensionCount = enabled_count, .ppEnabledExtensionNames = enabled,
@@ -3482,6 +3489,8 @@ static const struct { const char *name; int (*run)(void); int opt_in; } TESTS[] 
 #include "vktest_host_copy.h"
 #include "vktest_transfer_queue.h"
 
+#include "vktest_wsi.h"
+
 int main(int argc, char **argv, char **envp)
 {
     if(argc == 2 && !strcmp(argv[1], "--descriptor-pressure")) return descriptor_pressure(0);
@@ -3565,6 +3574,7 @@ int main(int argc, char **argv, char **envp)
         printf("VKTEST requested Vulkan 1.%u\n", VK_API_VERSION_MINOR(requested_api));
         return host_image_copy();
     }
+    if(argc == first_case + 1 && !strcmp(argv[first_case], "--wsi-snapshot")) return wsi_snapshot();
     if(argc == first_case + 1 && !strcmp(argv[first_case], "--ycbcr-snapshot"))
     {
         if(first_case == 1) requested_api = VK_API_VERSION_1_3;

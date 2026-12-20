@@ -49,6 +49,7 @@ import { create_remote_renderer } from "./gpu_remote_renderer.mjs";
 import { IMAGES, directory_of } from "../lib/alpine_image.mjs";
 import { PictureSink, save_png } from "../lib/picture_sink.mjs";
 import { drivers, read_cases, read_vulkaninfo, verify_vktest } from "./venus_baseline.mjs";
+import { qualified, qualified_api, renderer_identity } from "./venus_release.mjs";
 import { mustpass_media, receive_mustpass, runtime_fingerprint } from "./venus_full_cts.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -117,8 +118,8 @@ const mixed_memory_profile = (process.env.VKTEST_ONLY || "").trim().split(/\s+/)
 const serial_probe_count = Number(ordered_cas_profile) + Number(workgroup_memory_profile) + Number(divergent_memory_profile) + Number(mixed_memory_profile);
 const float_suites = ["float-controls2", "float-products", "float-integral", "float-math", "float-transcendentals", "float-geometry"];
 const cts_f16 = float_suites.some(name => cts_suite === name + "-f16");
-const core14_candidate = process.env.GPU_VENUS_CORE14 === "1";
-const p3_combined = core14_candidate || process.env.GPU_VENUS_P3_COMBINED === "1";
+let core14_candidate = process.env.GPU_VENUS_CORE14 === "1";
+let p3_combined = core14_candidate || process.env.GPU_VENUS_P3_COMBINED === "1";
 const software_half = process.env.GPU_VENUS_SOFTWARE_HALF === "1";
 if(software_half) assert.ok(cts_f16 && !p3_combined && venus_baseline && process.env.GPU_RENDERER === "chrome",
     "software half diagnostics require an isolated f16 CTS suite on Chrome");
@@ -126,7 +127,7 @@ const dxvk_candidate = process.env.GPU_VENUS_DXVK_CANDIDATE === "1";
 const core12_candidate = process.env.GPU_VENUS_CORE12 === "1" || cts_suite === "spirv-core12";
 const core13_candidate = process.env.GPU_VENUS_CORE13 === "1" || dxvk_candidate || ycbcr_snapshot || p3_combined ||
     native_storage_images || stage_ordering || serial_probe_count > 0;
-const candidate_api = core14_candidate ? "1.4" : core13_candidate ? "1.3" : core12_candidate ? "1.2" : "";
+let candidate_api = core14_candidate ? "1.4" : core13_candidate ? "1.3" : core12_candidate ? "1.2" : "";
 if(candidate_api)
 {
     assert.ok(venus_baseline && system_disk && process.env.GPU_RENDERER === "chrome", "the Vulkan candidate needs the installed Venus guest");
@@ -746,6 +747,7 @@ const SCENARIOS = {
                 "sed -i 's|\"library_path\"[[:space:]]*:[[:space:]]*\"[^\"]*\"|\"library_path\": \"/tmp/libvulkan_virtio.so\"|' /usr/share/vulkan/icd.d/virtio_icd.x86_64.json && " +
                 "grep -Fq /tmp/libvulkan_virtio.so /usr/share/vulkan/icd.d/virtio_icd.x86_64.json && " : "") +
                 "echo STEP_VKTEST_READY", /STEP_VKTEST_READY/],
+            ...(process.env.GPU_VENUS_WSI_SNAPSHOT === "1" ? [["HOST wsi-snapshot", null]] : []),
             ...(p3_steps.length ? p3_steps.map(name => ["HOST " + name, null]) : [[device_scope_cts ? "HOST device-scope-cts" : address_snapshot ? "HOST address-snapshot" : ycbcr_snapshot ? "HOST ycbcr-snapshot" :
                 host_image_copy ? "HOST host-image-copy" : descriptor_pressure ? "HOST descriptor-pressure" :
                     transfer_queue ? "HOST transfer-queue" : "HOST venus-baseline", null]]),
@@ -917,12 +919,19 @@ const DISKS = arm ? "REPO=; TESTS=; for d in /sys/block/vd*; do case \"$(cat $d/
 
 
 const large_live_root = !system_disk && ["virgl", "venus", "vkcube"].includes(scenario);
-const memory_size = Number(process.env.LINUX_GPU_MEMORY || (dxvk_disk || full_cts ? 2048 : arm || large_live_root ? 1536 : 1024)) * 1048576;
+// Ordinary installed guests without the qualified ICD keep the legacy profile.
+// Explicit experiment flags and requests for older APIs always take precedence.
+const auto14 = !!(venus_baseline && system_disk && venus_icd_library && process.env.GPU_RENDERER === "chrome" &&
+    process.env.GPU_LEVEL === "venus" && !candidate_api && !process.env.VKTEST_API && !process.env.VKTEST_ONLY &&
+    !process.env.MESA_VK_VERSION_OVERRIDE && !experiments.length &&
+    !Object.keys(process.env).some(k => k.startsWith("GPU_VENUS_") &&
+        !["GPU_VENUS_ICD_LIBRARY", "GPU_VENUS_WSI_SNAPSHOT"].includes(k)));
+const memory_size = Number(process.env.LINUX_GPU_MEMORY || (dxvk_disk || full_cts || auto14 ? 2048 : arm || large_live_root ? 1536 : 1024)) * 1048576;
 const release_build = !!+process.env.TEST_RELEASE_BUILD;
-const full_runtime = full_cts ? runtime_fingerprint(root, system_disk ? [system_disk] :
+const full_runtime = full_cts || auto14 ? runtime_fingerprint(root, system_disk ? [system_disk] :
     [iso, repo, directory + "boot/vmlinuz-virt", directory + "boot/initramfs-virt"], process.env.WASM_PATH, release_build, memory_size) : null;
 const { V86 } = await import(release_build ? "../../build/libv86.mjs" : "../../src/main.js");
-if(core14_candidate)
+if(core14_candidate || auto14)
 {
     const directory = path.join(root, "src/graphics_adapters/virtio_gpu");
     const files = release_build ? [path.join(root, "build/v86-virtio-gpu.js")] :
@@ -1172,8 +1181,8 @@ let lost_gpu;
 const submission_history = [];
 let submission_trace_count = 0;
 const remote = LEVEL_3D && process.env.GPU_RENDERER === "chrome" ? await create_remote_renderer({
-    webgpu_info: venus_baseline, pin_venus_build: core14_candidate, serial_compute: cts_serial_compute || address_snapshot || core13_candidate || ordered_cas_profile,
-    maintenance4: maintenance4_profile, depth_clamp: cts_suite === "depth-clamp" || dxvk_candidate,
+    webgpu_info: venus_baseline, pin_venus_build: core14_candidate || auto14, serial_compute: auto14 || cts_serial_compute || address_snapshot || core13_candidate || ordered_cas_profile,
+    maintenance4: maintenance4_profile || auto14, depth_clamp: cts_suite === "depth-clamp" || dxvk_candidate,
     native_array_layers,
     float16: cts_f16 && !software_half, software_half,
     gpu_timestamps: cts_suite === "gpu-timestamps",
@@ -1181,9 +1190,9 @@ const remote = LEVEL_3D && process.env.GPU_RENDERER === "chrome" ? await create_
     bc_textures: bc_profile || dxvk_candidate,
     bc_native: cts_suite === "bc-native" || dxvk_candidate,
     precise_occlusion: cts_suite === "precise-occlusion" || dxvk_candidate,
-    helper_query: cts_suite === "helper-query" || core13_candidate,
+    helper_query: auto14 || cts_suite === "helper-query" || core13_candidate,
     clip_distances: cts_suite === "clip-distances" || dxvk_candidate,
-    on_log: maintenance4_profile ? line => {
+    on_log: maintenance4_profile || auto14 ? line => {
         if(/^\[vx\] (?:WebGPU:|a pipeline failed:|VX op \d+ failed:)/.test(line)) maintenance4_renderer_errors.push(line);
         if(line.startsWith("[webgpu-host] GPUDevice lost"))
         {
@@ -1194,6 +1203,19 @@ const remote = LEVEL_3D && process.env.GPU_RENDERER === "chrome" ? await create_
     } : undefined,
     shader_dir: device_scope_cts && !full_cts ? path.join(out, "shaders") : undefined,
 }) : null;
+if(auto14)
+{
+    const inputs = { runtime: await full_runtime, icd: baseline.venusIcdSha256,
+        renderer: renderer_identity(remote.stats.rendererSha256, remote.webgpu) };
+    baseline.automaticProfile = inputs;
+    baseline.api = qualified_api(inputs);
+    if(baseline.api === "1.4")
+    {
+        core14_candidate = p3_combined = true;
+        candidate_api = baseline.api;
+    }
+    write_baseline();
+}
 if(maintenance4_profile) assert.ok(remote, "maintenance4 tests require the Chrome renderer buffer limit probe");
 if(bc_profile) assert.ok(remote, "BC tests require the Chrome renderer feature probe");
 const trace = LEVEL_3D && !remote ?
@@ -1474,6 +1496,24 @@ function combined_configuration(model)
         profile.configurationSha256 = createHash("sha256").update(bytes).digest("hex");
     }
     return profile;
+}
+
+async function run_wsi_snapshot()
+{
+    const before = await capture_venus_output("wsi-before",
+        "export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.x86_64.json; " +
+        "rm -f /tmp/venus-wsi-resume /tmp/wsi.rc /tmp/wsi.log; " +
+        "(/tmp/vktest --api " + baseline.api + " --wsi-snapshot >/tmp/wsi.log 2>&1; echo $? >/tmp/wsi.rc) </dev/null >/dev/null 2>&1 & " +
+        "while ! grep -q '^VKTEST WSI acquired' /tmp/wsi.log && ! test -e /tmp/wsi.rc; do sleep 1; done; cat /tmp/wsi.log");
+    assert.equal(before.status, 0, before.log);
+    assert.match(before.log, /^VKTEST WSI acquired$/m);
+    const snapshotBytes = await save_and_restore();
+    const after = await capture_venus_output("wsi-restored", "touch /tmp/venus-wsi-resume; " +
+        "while ! test -e /tmp/wsi.rc; do sleep 1; done; cat /tmp/wsi.log; exit $(cat /tmp/wsi.rc)");
+    assert.equal(after.status, 0, after.log);
+    assert.match(after.log, /^VKTEST WSI presented 64x48\nVKTEST WSI presented 96x64$/m);
+    baseline.wsiSnapshot = { snapshotBytes, platform: "headless", presented: ["64x48", "96x64"] };
+    write_baseline();
 }
 
 async function run_ycbcr_snapshot(venus)
@@ -3020,6 +3060,8 @@ try
     if(p3_combined)
     {
         baseline.p3Combined = combined_configuration(venus.vk);
+        if(auto14) assert.equal(baseline.p3Combined.configurationSha256, qualified.configuration,
+            "automatic Venus profile differs from the qualified configuration");
     }
     if(venus && +process.env.VENUS_TRACE)
     {
@@ -3115,6 +3157,7 @@ try
             else if(verb === "transfer-queue") await run_transfer_queue(venus);
             else if(verb === "descriptor-pressure") await run_descriptor_pressure();
             else if(verb === "address-snapshot") await run_address_snapshot();
+            else if(verb === "wsi-snapshot") await run_wsi_snapshot();
             else if(verb === "ycbcr-snapshot") await run_ycbcr_snapshot(venus);
             else if(verb === "device-scope-cts") await run_device_scope_cts();
             else if(verb === "set_display_size") emulator.set_display_size(...values.map(Number));

@@ -1387,3 +1387,69 @@ settings, replace `GPU_VENUS_DXVK_CANDIDATE=1` with
 The public key activates Advanced Edition. The bundled
 `Help/html/3dmarkusage.htm` documents `-gt1` as a Professional Edition switch.
 [UL legacy key](https://benchmarks.ul.com/legacy-benchmarks)
+
+## P4 Linux release checks
+
+The release combination uses the runtime from commit `bc4b0ca70` and the
+Mesa patches described under P3. The Linux section of the pinned
+`external/vulkancts/README.md` requires vk-default with image and shader
+source logging disabled. It specifies no additional base seeds. The default
+in `framework/common/tcuCommandLine.cpp` is 0. The guest selects only the
+Venus manifest via `VK_DRIVER_FILES` and clears `MESA_VK_VERSION_OVERRIDE`.
+The loader reports no implicit layers. The per-fraction command in /tmp/cts
+uses I from 0 to 15.
+
+```sh
+LD_LIBRARY_PATH=/tmp/cts/lib ./deqp-vk \
+  --deqp-caselist-file=/mnt/cts-lists/vk-default.txt \
+  --deqp-log-images=disable --deqp-log-shader-sources=disable \
+  --deqp-fraction="$I,16" \
+  --deqp-fraction-mandatory-caselist-file=/mnt/cts-lists/vk-fraction-mandatory-tests.txt \
+  --deqp-log-flush=disable --deqp-log-filename=/dev/ttyS1
+```
+
+The [P4 record](p4-progress.json) reuses the completed P3 run. The QPA audit
+now also groups WSI by platform. The verifier checks all 16 original QPA
+digests, renderer identities, ICD and configuration, every distinct rejection
+reason and count, and all required passes. See [the disposition of optional
+cases](p3-support-review.json). Headless exclusions include unsupported
+present modes, scaling and transforms. The guest exposes no Wayland, Xlib
+or XCB surface extensions. The two passes each under direct and direct_drm
+do not establish physical display support. This is an internal result.
+No Khronos submission has been made.
+
+Run from the repository root with a clean environment. For a new master use
+a fresh directory and run the commented command. To reproduce the recorded
+review point MASTER to the original local campaign. The verifier intentionally
+pins original QPA file hashes for the reviewed run. New captures require a
+fresh evidence review.
+
+```sh
+export GPU_ADAPTER=virtio_gpu GPU_LEVEL=venus GPU_SCENARIO=venus GPU_RENDERER=chrome
+export GPU_SYSTEM_DISK=../retro-gaming-site/linux/alpine-virt-3.24-x86_64.img
+export GPU_APK_REPO=build/venus-p3/recheck-cache
+ICD=build/venus-p3/mesa-host-copy/alpine-patched/src/virtio/vulkan/libvulkan_virtio.so
+MASTER=build/venus-p3/master-dec19-unified
+R=build/venus-p4
+mkdir -p "$R"
+# GPU_VENUS_CTS_TAR=build/venus-p1/cts-1.4.7.1/cts.tar GPU_VENUS_ICD_LIBRARY="$ICD" GPU_VENUS_CORE14=1 GPU_OUT="$MASTER" node tests/x64/venus_parallel_cts.mjs 16 7
+python3 -B tests/acceptance/venus/audit_qpa.py "$MASTER"
+export GPU_VENUS_WSI_SNAPSHOT=1
+GPU_OUT="$R/legacy" node tests/x64/linux_gpu.mjs
+export GPU_VENUS_ICD_LIBRARY="$ICD"
+GPU_OUT="$R/candidate" GPU_VENUS_CORE14=1 LINUX_GPU_MEMORY=2048 node tests/x64/linux_gpu.mjs
+GPU_OUT="$R/auto" LINUX_GPU_MEMORY=2048 node tests/x64/linux_gpu.mjs
+GPU_OUT="$R/fallback" LINUX_GPU_MEMORY=1024 node tests/x64/linux_gpu.mjs
+node tests/devices/virtio_gpu_gfxstream_render.js >"$R/render.log" 2>&1
+node tests/glbridge/gl_multipass_browser_runner.js vx_transfer_browser_test.html >"$R/transfer.log" 2>&1
+for f in tests/devices/virtio_gpu{,_venus,_gfxstream,_gfxstream_vk,_hostmem,_present}.js tests/devices/{gfxstream,venus}_protocol.js
+do node "$f" || exit 1
+done >"$R/devices.log" 2>&1
+node tests/acceptance/venus/p4.mjs "$MASTER" "$R"
+```
+
+Each guest captures its ICD, feature and limit queries, runs graphics and
+compute against both Venus and lavapipe, and checks Venus on hardware WebGPU.
+The WSI probe saves the VM with a live acquired swapchain image, restores it,
+clears and presents, then replaces the swapchain at a second extent. Setting
+`GPU_VENUS_CORE14=0` keeps automatic promotion disabled.

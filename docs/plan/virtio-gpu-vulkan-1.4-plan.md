@@ -676,6 +676,12 @@ Vulkan 前端分配时保留堆记账，VX 在首次访问时创建 GPU 缓冲�
 
 正式对外宣称 Khronos conformant 还须按其流程完成提交并获接受。验收记录分别列出内部 CTS 状态和官方状态。[Khronos 合规产品名录](https://www.khronos.org/conformance/adopters/conformant-products/vulkan)
 
+#### P4 内部验收通过（2026-12-20）
+
+本次发布组合为 Alpine 3.24.4 x86_64、Mesa Venus 26.1.6 候选 ICD、Chrome 159.0.8154.108 和 Apple M1 Pro Metal。固定版 Linux README 指定 vk-default，默认种子为 0。重新审计了 P3 同构建的 16 份 QPA，3,215,124 项完整匹配，24,196 个必过项通过。原生窗口系统未纳入本组合。无窗口表面 WSI 有 123 项 Pass、3,905 项 NotSupported。四种配置均验证了获取图像、快照恢复、呈现与改变尺寸后重建交换链。共享前端、设备和传输回归通过。
+
+安装盘运行器仅在完整指纹匹配时自动启用 1.4，已验证改变内存配置回退至 1.1。其他启动路径维持原版本。未提交 Khronos 官方认证。[验收记录](../../tests/acceptance/venus/p4-progress.json) · [复现方式](../../tests/acceptance/venus/README.md#p4-linux-release-checks)
+
 ## 测试用例放在哪里
 
 下表中的“新增”指实施时拟建的位置。复用已有运行器，同一故障在能重现它的最低一层保留小用例。涉及驱动与宿主交互时，再保留一个客体端到端用例。

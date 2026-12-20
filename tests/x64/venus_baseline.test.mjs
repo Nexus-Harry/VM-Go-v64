@@ -246,3 +246,17 @@ test("starting a later CTS fraction preserves the mounted ISO identity", {
     assert.notEqual(first.expected, second.expected);
     assert.deepEqual(first.mandatory, second.mandatory);
 });
+
+test("automatic Venus 1.4 selection requires the complete qualified profile", async () => {
+    const { qualified, qualified_api, renderer_identity } = await import("./venus_release.mjs");
+    assert.equal(qualified_api(qualified), "1.4");
+    for(const key of ["runtime", "renderer", "icd"])
+        assert.equal(qualified_api({ ...qualified, [key]: "changed" }), "1.1");
+    const gpu = { adapter: { isFallbackAdapter: false }, version: "test", features: ["b", "a"], limits: { x: 1 } };
+    const hash = renderer_identity({}, gpu);
+    assert.ok(hash);
+    assert.equal(renderer_identity({}, { ...gpu, features: ["a", "b"] }), hash);
+    assert.notEqual(renderer_identity({}, { ...gpu, limits: { x: 2 } }), hash);
+    assert.equal(renderer_identity({}, { ...gpu, requestedSwiftShader: true }), null);
+    assert.equal(renderer_identity({}, { ...gpu, adapter: { isFallbackAdapter: true } }), null);
+});
