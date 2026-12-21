@@ -17,7 +17,9 @@ import { hardware_rows } from "./describe.js";
 import { open_settings } from "./settings.js";
 import { PRESETS, preset, preset_config } from "../guest_presets.js";
 import { create_image, list_images, new_image_name } from "../disk_service_client.js";
-import { create_disk } from "../browser_disks.js";
+import { flex_entries } from "../flex_image.js";
+import { import_flex } from "../flex_import.js";
+import { create_disk, make_room, delete_disk } from "../browser_disks.js";
 import { inspect_android_package, import_android_package, import_android_package_to_service, sort_android_files, hash_file, USERDATA_GIB,
     DEFAULT_USERDATA_GIB } from "../android_import.js";
 import { ANDROID_CATALOG } from "../android_catalog.js";
@@ -99,7 +101,7 @@ export function open_wizard(options)
             /** @type {AbortController | null} the import going on (its Cancel) */
             importing: null,
         };
-        const flex = { cores: 2, memory: 4096, gib: 32, file: /** @type {File | null} */ (null) };
+        const flex = { cores: 2, memory: 4096, gib: 32, entries: /** @type {any[]} */ ([]), index: 0, handle: null, file: /** @type {File | null} */ (null) };
         const is_flex = () => state.source === "chromeos_flex";
         const element = /** @type {HTMLDialogElement} */ (h("dialog.wizard-dialog", { "aria-label": "New virtual machine" }));
         const symbian_archive = /** @type {HTMLInputElement} */ (h("input", { type: "file", accept: ".zip,.rar,.7z",
@@ -198,6 +200,39 @@ export function open_wizard(options)
         const finish = async customize =>
         {
             state.error = "";
+            if(is_flex() && flex.file)
+            {
+                const abort = state.importing = new AbortController();
+                const entry = flex.entries[flex.index];
+                let usb, target;
+                render();
+                try
+                {
+                    const bytes = state.disk_mb * 1048576;
+                    await make_room(bytes + (entry.raw ? 0 : entry.size), /** @type {any} */ (options.store));
+                    if(!entry.raw)
+                    {
+                        usb = await import_flex(flex.file, entry, options.store, abort.signal,
+                            done => import_progress("Extracting USB disk " + Math.floor(100 * done / entry.size) + "%"));
+                        state.image = { kind: "browser", path: usb.path, size: usb.size };
+                    }
+                    else if(flex.handle && state.image?.kind === "file") state.image.handle = await options.store.put_handle(flex.handle);
+                    abort.signal.throwIfAborted();
+                    target = await create_disk(bytes, state.name, /** @type {any} */ (options.store));
+                    abort.signal.throwIfAborted();
+                    close(build(target.path));
+                }
+                catch(e)
+                {
+                    state.importing = null;
+                    state.progress = "";
+                    state.error = abort.signal.aborted ? "Import cancelled" : e.message;
+                    if(target) await delete_disk(target.id);
+                    if(usb) await delete_disk(usb.id);
+                    select_flex(flex.index);
+                }
+                return;
+            }
             let url;
             /** @type {Image | null} */ let ios_nand = null;
             if(state.source === "symbian")
@@ -210,7 +245,7 @@ export function open_wizard(options)
                 try
                 {
                     const config = await import_syborg_package(s.file, s.report, s.name.trim(), state.notes,
-                        { store: options.store, signal: abort.signal, progress: symbian_progress });
+                        { store: options.store, signal: abort.signal, progress: import_progress });
                     close(config);
                 }
                 catch(error)
@@ -328,15 +363,64 @@ export function open_wizard(options)
             close(config);
         };
 
+        function select_flex(index)
+        {
+            flex.index = index;
+            const entry = flex.entries[index], file = flex.file;
+            if(file && entry)
+            {
+                state.image = entry.raw ? { kind: "file", name: file.name, size: file.size, last_modified: file.lastModified } :
+                    { kind: "browser", path: "(extracted when finished)", size: entry.size };
+            }
+            render();
+        }
+
+        async function inspect_flex(file, handle = null)
+        {
+            if(!file) return;
+            flex.file = file;
+            flex.handle = handle;
+            flex.entries = [];
+            state.image = null;
+            state.error = "";
+            state.progress = "Checking recovery image…";
+            render();
+            try
+            {
+                const entries = await flex_entries(file);
+                if(flex.file !== file || !is_flex()) return;
+                flex.entries = entries;
+                state.progress = "";
+                select_flex(0);
+            }
+            catch(e)
+            {
+                if(flex.file !== file || !is_flex()) return;
+                state.progress = "";
+                state.error = e.message;
+                render();
+            }
+        }
+
         function flex_picker()
         {
-            return [h("input", { type: "file", accept: ".bin", "aria-label": "Flex recovery image", onchange: e => {
-                const file = e.target.files[0];
-                if(!file) return;
-                flex.file = file;
-                state.image = { kind: "file", name: file.name, size: file.size, last_modified: file.lastModified };
-                render();
-            } }), flex.file ? h("p", null, flex.file.name + " · " + format_size(flex.file.size)) : null];
+            const picker = /** @type {any} */ (window).showOpenFilePicker;
+            const choose = async () => {
+                try
+                {
+                    const [handle] = await picker({ multiple: false, types: [{ description: "ChromeOS Flex", accept: {
+                        "application/octet-stream": [".bin"], "application/zip": [".zip"] } }] });
+                    await inspect_flex(await handle.getFile(), handle);
+                }
+                catch(e) { if(e.name !== "AbortError") { state.error = e.message; render(); } }
+            };
+            return [picker ? h("button", { type: "button", onclick: choose }, "Choose Flex recovery image (.bin or .zip)…") :
+                h("input", { type: "file", accept: ".bin,.zip", "aria-label": "Flex recovery image", onchange: e => inspect_flex(e.target.files[0]) }),
+                flex.file ? h("p", null, flex.file.name) : null,
+                flex.entries.length > 1 ? source_select("Recovery disk", String(flex.index),
+                    flex.entries.map((e, i) => ({ value: String(i), title: e.name })), i => select_flex(+i)) : null,
+                state.image ? h("p.note", null, "USB installer · " + format_size(flex.entries[flex.index].size) +
+                    (state.image.kind === "file" ? " · read only" : " · extracted automatically in browser storage")) : null];
         }
 
         function flex_hardware()
@@ -388,6 +472,7 @@ export function open_wizard(options)
                         state.disk = "new";
                         state.disk_mb = flex.gib * 1024;
                         flex.file = null;
+                        flex.entries = [];
                     }
                     else if(state.preset === "chromeos_flex") choose_preset("other");
                     else if(value !== "ios" && value !== "symbian") choose_preset(state.preset);
@@ -437,7 +522,7 @@ export function open_wizard(options)
                 choices.map(({ value, title }) => h("option", { value, selected: value === selected }, title)));
         }
 
-        function symbian_progress(text)
+        function import_progress(text)
         {
             state.progress = text;
             const status = element.querySelector(".wizard-status");
@@ -457,7 +542,7 @@ export function open_wizard(options)
             try
             {
                 const report = await check_syborg_package(file, { profile: syborg_device(s.device).profile.id,
-                    signal: checking.signal, progress: symbian_progress });
+                    signal: checking.signal, progress: import_progress });
                 if(s.checking === checking) s.report = report;
             }
             catch(error)
@@ -870,6 +955,11 @@ export function open_wizard(options)
                     h("tr", null, h("th", null, label), h("td", null, value)))))];
             }
             const config = build();
+            if(is_flex()) return [h("h3", null, config.name),
+                h("p", null, "Recovery USB · " + flex.entries[flex.index].name + " · " + format_size(flex.entries[flex.index].size)),
+                h("p", null, "New browser disk · " + flex.gib + " GiB · AHCI"),
+                h("p", null, flex.cores + " cores · " + flex.memory + " MiB · VirtIO-GPU + VirGL"),
+                h("p.note", null, "The installer will erase the new disk. Browser storage use can grow as you write data.")];
             if(state.source === "ios") return [
                 h("h3", null, config.name),
                 h("p.note", null, "The image contains Apple system files. Keep it as a personal backup."),

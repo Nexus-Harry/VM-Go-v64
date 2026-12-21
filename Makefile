@@ -588,7 +588,7 @@ run: browser build/v86.wasm
 
 # The VM manager as a static site in build/pages (tools/pages_dist.mjs, for
 # Cloudflare Pages: .github/workflows/pages.yml, docs/vm-manager.md)
-PAGES_BUILD=build/v86_app.js build/android-import-worker.js build/ios-import-worker.js build/ios-install-worker.js build/symbian-import-worker.js build/libv86.mjs build/cpu-worker.js build/vcpu-worker.js build/xterm.js \
+PAGES_BUILD=build/v86_app.js build/flex-import-worker.js build/android-import-worker.js build/ios-import-worker.js build/ios-install-worker.js build/symbian-import-worker.js build/libv86.mjs build/cpu-worker.js build/vcpu-worker.js build/xterm.js \
 	build/v86.wasm build/v86-fallback.wasm build/v86-parallel.wasm \
 	build/v86-arm64.wasm build/v86-arm64-fallback.wasm build/v86-arm64-parallel.wasm $(DEVICE_PLUGINS)
 .PHONY: pages
@@ -988,12 +988,16 @@ node_modules/.bin/esbuild node_modules/.bin/tsc: package.json package-lock.json
 	touch node_modules/.bin/esbuild node_modules/.bin/tsc
 
 .PHONY: app app-check
-app: symbian-assets build/v86_app.js build/android-import-worker.js build/ios-import-worker.js build/ios-install-worker.js build/symbian-import-worker.js build/libv86.mjs build/cpu-worker.js build/vcpu-worker.js build/v86-arm64-parallel.wasm ios-install-assets ios-graphics-assets ios-graphics-assets-n94
+app: symbian-assets build/v86_app.js build/flex-import-worker.js build/android-import-worker.js build/ios-import-worker.js build/ios-install-worker.js build/symbian-import-worker.js build/libv86.mjs build/cpu-worker.js build/vcpu-worker.js build/v86-arm64-parallel.wasm ios-install-assets ios-graphics-assets ios-graphics-assets-n94
 
 build/v86_app.js: $(APP_FILES) node_modules/.bin/esbuild
 	mkdir -p build
 	node_modules/.bin/esbuild src/app/main.js --bundle --format=esm --target=es2022 --minify --sourcemap \
 		--external:v86 --outfile=build/v86_app.js --log-level=warning
+
+build/flex-import-worker.js: src/app/flex_import_worker.js src/app/flex_image.js $(wildcard src/android/*.js) node_modules/.bin/esbuild
+	mkdir -p build
+	node_modules/.bin/esbuild $< --bundle --format=esm --target=es2022 --minify --sourcemap --outfile=$@ --log-level=warning
 
 # the Android importer's worker (src/app/android_import.js starts it): the
 # image library of src/android/ and a browser disk's sync access handle
