@@ -352,6 +352,21 @@ Virgl.prototype.destroy_resource = function(r)
 };
 
 /**
+ * GX uses tightly packed rows. In VirGL a zero stride refers to the full
+ * mip level in guest memory, even when only a damage rectangle is copied.
+ * @param {!Resource3D} r
+ */
+function transfer_layout(r, level, w, h, stride, layer_stride)
+{
+    const { bytes, bw, bh } = r.block();
+    const width = Math.max(1, Math.floor(r.width / 2 ** level));
+    const height = Math.max(1, Math.floor(r.height / 2 ** level));
+    const pitch = stride || Math.ceil(width / bw) * bytes;
+    const slice = layer_stride || pitch * Math.ceil(height / bh);
+    return { row_bytes: Math.ceil(w / bw) * bytes, rows: Math.ceil(h / bh), pitch, slice, bh };
+}
+
+/**
  * TRANSFER_TO_HOST_3D: a box of a level from the guest's backing (rows of
  * `stride` bytes, layers or slices `layer_stride` apart, from `offset`) into GX
  * @param {!Resource3D} r
@@ -368,11 +383,8 @@ Virgl.prototype.transfer_to_host = function(r, box, level, offset, stride, layer
         this.flush_big();
         return true;
     }
-    const { bytes: block_bytes, bw, bh } = r.block();
-    const row_bytes = Math.ceil(w / bw) * block_bytes, rows = Math.ceil(h / bh);
+    const { row_bytes, rows, pitch, slice } = transfer_layout(r, level, w, h, stride, layer_stride);
     const volume = r.target === TARGET.TEXTURE_3D;
-    const pitch = stride || row_bytes;
-    const slice = layer_stride || pitch * rows;
     for(let i = 0; i < Math.max(1, d); i++)
     {
         const data = new Uint8Array(row_bytes * rows);
@@ -408,11 +420,8 @@ Virgl.prototype.transfer_from_host = function(r, box, level, offset, stride, lay
         this.after_work(done);
         return;
     }
-    const { bytes: block_bytes, bw, bh } = r.block();
-    const row_bytes = Math.ceil(w / bw) * block_bytes, rows = Math.ceil(h / bh);
+    const { row_bytes, rows, pitch, slice, bh } = transfer_layout(r, level, w, h, stride, layer_stride);
     const volume = r.target === TARGET.TEXTURE_3D;
-    const pitch = stride || row_bytes;
-    const slice = layer_stride || pitch * rows;
     const per_request = Math.max(1, Math.floor(READBACK_MAX_BYTES / row_bytes));
     for(let i = 0; i < Math.max(1, d); i++)
     {

@@ -848,6 +848,7 @@ devices-test: build/v86-debug.wasm
 	./tests/devices/virtio_gpu_gfxstream_vk.js
 	./tests/devices/gfxstream_protocol.js
 	./tests/devices/virgl_tgsi.js
+	node tests/devices/virgl_transfer.js
 	./tests/devices/vmware_backdoor.js
 	./tests/devices/mmio_ram.js
 	./tests/devices/virtio_9p.js
