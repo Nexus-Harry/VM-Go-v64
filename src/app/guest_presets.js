@@ -293,9 +293,10 @@ export const PRESETS = [
     },
     {
         id: "chromeos_flex", name: "ChromeOS Flex (x86_64)", guest: "linux", verified: false,
-        basis: "Installation and acceleration not verified: docs/plan/chromeos-flex-plan.md",
+        basis: "Reven 16805.36.0 installed, Canvas and WebGL tested. Account settings not verified. See docs/plan/chromeos-flex-plan.md",
         install: ["chromeos_flex"], install_text: "Boot the Reven recovery image as a USB disk.",
-        disk_mb: 32 * GB, disk_location: "browser", issues: ["Experimental. Installation and graphics are under test."],
+        disk_mb: 32 * GB, disk_location: "browser",
+        issues: ["WebGPU is required for VirGL.", "Use Power → Suspend before leaving. The screen may stay black after automatic sleep."],
         checklist: ["Shut down after installation, then remove the recovery USB disk before starting again."],
         hardware: c => {
             pc({ ...MODERN_WINDOWS_PC, memory: 4 * GB, adapter: "virtio_gpu", uefi: true })(c);
