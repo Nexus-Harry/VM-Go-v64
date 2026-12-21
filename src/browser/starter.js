@@ -2059,6 +2059,12 @@ V86.prototype.get_diagnostics = async function(include_steps = false)
     return this.v86.cpu.get_diagnostics(include_steps);
 };
 
+/** Whether the display adapter has a host 3D renderer after emulator-ready. */
+V86.prototype.has_adapter_renderer = function()
+{
+    return !!this.adapter_renderer;
+};
+
 /**
  * Press the ACPI power button. A running ACPI guest gets a power button event
  * (usually starting an orderly shutdown). A machine that the guest has turned

@@ -1487,6 +1487,9 @@ export class V86 {
      */
     restart(): Promise<void>;
 
+    /** Whether the display adapter has a host 3D renderer after emulator-ready. */
+    has_adapter_renderer(): boolean;
+
     /**
      * Press the ACPI power button. A running ACPI guest gets a power button
      * event (usually starting an orderly shutdown); a machine the guest has

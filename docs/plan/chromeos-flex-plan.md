@@ -1,6 +1,6 @@
 # ChromeOS Flex x86_64 安装向导计划
 
-状态：实施中。OVMF 已从 Reven USB 启动，安装和 GPU 验收仍待验证。
+状态：实施中。原版 Reven 已安装并从硬盘启动，GPU 验收仍待完成。
 
 **完成条件：C0–C4 完成且 C5（GPU 2D）和 C6（GPU 3D）均通过。**
 任一 GPU 专项未测、受阻或失败时，保留实验性标记和 `verified: false`。
@@ -34,7 +34,7 @@ ROOT-A/B 和 EFI-SYSTEM，EFI 分区中可见 `BOOTX64.EFI`。这些信息用于
 | 安装介质 | [xHCI](../usb.md) USB 大容量存储，源文件只读 | 客户机识别为可移动盘，允许临时写入，源文件保持不变 |
 | 安装目标 | hda，Q35 AHCI，32 GiB，浏览器持久化磁盘 | 安装器识别内部盘，关机后写入仍保留 |
 | 显示 | [VirtIO-GPU + VirGL](../gpu-devices.md)，Graphics proxy 开启，Vulkan 关闭 | 分别记录 EFI 画面、内核接管显示、桌面和实际渲染器 |
-| 网络、输入 | E1000、USB tablet、键盘 | 检查驱动、DHCP、DNS、联网及键鼠操作 |
+| 网络、输入 | E1000 + Wisp、USB tablet、键盘 | 检查驱动、DHCP、DNS、联网及键鼠操作 |
 
 按以下顺序记录结果，每次只改变一个变量。保存提交号、浏览器版本、宿主配置、镜像版本、
 启动耗时、最后画面或日志和复现步骤，更新本节的验证记录。
@@ -59,7 +59,7 @@ ROOT-A/B 和 EFI-SYSTEM，EFI 分区中可见 `BOOTX64.EFI`。这些信息用于
 - ChromeOS Flex 入口只显示只读的 **VirtIO-GPU + VirGL**。不提供 GPU 下拉菜单、3D 开关或
   Vulkan 选项。其他系统和通用 Settings 保持原样。
 - 预设固定 `display.adapter = "virtio_gpu"`、`display.proxy = true`、`display.vulkan = "none"`。
-  沿用 Graphics proxy 加载 WebGPU 渲染库，不修改客户机镜像或宿主图形实现。保持 GPU 级别自动选择，
+  沿用 Graphics proxy 加载 WebGPU 渲染库，保持客户机镜像不变，允许修复 v64 宿主图形实现。保持 GPU 级别自动选择，
   渲染器可用时预期为 `virgl43-hostmem`。若设备自动降到 `2d-blob`，提示未启用 3D 加速；
   若渲染库加载失败导致无法启动，显示具体错误。两种情况均不增加可选显卡。
 - [Google 最低要求](https://support.google.com/chromeosflex/answer/11552529?hl=en)
@@ -143,8 +143,8 @@ v64 的 WebGPU 渲染。分别收集两端的证据，避免把宿主支持 WebG
 
 | 必测项 | 当前结果 | 验收证据 |
 | --- | --- | --- |
-| C5 GPU 2D | 部分验证，未通过 | 启动阶段切换显示模式成功。仍需在已安装的系统中完成桌面验收 |
-| C6 GPU 3D | 未测 | 待补充渲染器报告、WebGL 结果、参考帧、性能数据及日志 |
+| C5 GPU 2D | 部分验证，未通过 | 启动和安装时切换显示模式成功。首次设置网络页局部重绘残留，仍需完成桌面验收 |
+| C6 GPU 3D | 未通过 | 修复后原版客户机已进入欢迎页，仍需完整桌面和持续负载验证 |
 
 每次验收记录提交号、镜像版本、宿主 GPU、浏览器版本、虚拟机配置和复现步骤。
 只有 C0–C4 完成且同一候选版本的 C5、C6 均通过，才可将预设改为 `verified: true` 并标记支持完成。
@@ -166,10 +166,66 @@ v64 的 WebGPU 渲染。分别收集两端的证据，避免把宿主支持 WebG
   验证保存失败回滚、空间不足、中断恢复和移除安装介质。向导 dialog、linux、uefi、ios_dialog、
   android_x86 回归通过。真实 ZIP 流式解压与 BIN 逐字节匹配（9,523,261,952 字节）。
   用 `tests/app/flex_test.html isolated=1 webgpu=1 image=/build/flex-test/reven.zip` 和同名 BIN
-  分别验证向导创建配置并启动模拟器。此项不证明已进入安装器或安装后可冷启动。
+  分别验证向导创建配置并启动模拟器。此项仅检查启动。
+- 使用 C6 宿主修复和原版 BIN 运行完整安装。目标是新的 OPFS 32 GiB AHCI 盘，
+  2 核、4096 MiB。客户机 os_install_service 报告 `install succeeded`，随后自动关机。
+  库中点击移除介质并启动，保存的 USB 磁盘数为 0，UEFI 变量文件为 540672 字节。
+  第一次冷启动约 8 分钟后显示 1024×768 欢迎页，使用客户机电源菜单正常关机。
+  重载后第二次冷启动也进入欢迎页。两次启动均确认没有挂载安装介质，系统盘及变量盘标识相同。
+  E1000 原默认 relay 在此环境下只有出站流量，首次设置停在 Ethernet Connecting。
+  关机时保存测试系统盘和变量盘，将副本的网络改为内置 Wisp，实测有双向流量，
+  可以进入 Getting the device ready。新建 Flex 默认采用 Wisp，已有虚拟机保留原配置。
 
 - C5（6c74d5e37）：独立 Chrome 实例中从真实 ZIP 启动，启动阶段将 iframe 和虚拟显示器从
   1280×900 调到 1024×768 再恢复到 1280×900。控制台报告和截图尺寸均随之改变。
   [Canvas 2D 测试页](../../tests/app/flex_2d.html) 在宿主 Chrome 自测通过 7 个像素点。
   客户机需要单独打开此页，检查四角点击、遮挡重绘、文字和动画，挂起恢复后重跑。
   宿主自测不计入客户机通过项。
+
+- C6 初测：Apple Metal 3，宿主报告非回退适配器。客户机 Chrome 日志连续出现
+  `eglCreateContext ES 3.0 failed with error EGL_BAD_ATTRIBUTE`、`init_success:0`
+  和 `Software compositing fallback is unavailable`，未进入桌面。
+  Mesa 在 host_feature_check_version ≥ 9 时对所有多重采样绑定检查格式位图。
+  根据 [Mesa virgl_screen.c](https://gitlab.freedesktop.org/mesa/mesa/-/blob/main/src/gallium/drivers/virgl/virgl_screen.c)
+  和 [ANGLE GenerateCaps](https://chromium.googlesource.com/angle/angle/+/main/src/libANGLE/renderer/gl/renderergl_utils.cpp)，
+  ES 3.0 必需的非整数渲染缓冲格式需要支持至少 4 个样本。原位图只有颜色附件。
+  经用户同意，修复 v64 端的 VirGL 多重采样位图，将 GX 已支持的深度和模板附件纳入。
+  不修改恢复介质或客户机。
+- C6 复测：使用修复后的宿主重新启动相同版本的原版 BIN，客户机 GPU 进程报告
+  `init_success:1`。1280×900 欢迎页可操作，打开和关闭语言选择后 GX 记录 2786 次绘制、
+  138 次呈现、0 个错误。仍需验证客户机浏览器的渲染器和 WebGL。
+
+- C4 降级复测：Chrome 159 分别以 WebGPU 可用和禁用 GPU 的方式启动同一份关机副本。
+  前者 `has_adapter_renderer()` 为 true，无提示。后者无适配器，返回 false，
+  VirtIO-GPU 自动选择 `2d-blob`，控制台显示 ChromeOS Flex · 2D only。
+  两次只检查模拟器就绪和降级提示，不能证明无 WebGPU 时可进入桌面。
+
+### 首次设置与阻塞点
+
+- 网络默认值自 50448c222 起为 E1000 + Wisp。原版 ZIP 向导启动测试确认新配置使用
+  `wisps://wisp.mercurywork.shop/v86/`。不迁移已创建的虚拟机。
+- 从同一份关机后的系统盘和 UEFI 变量分别测试公共 Wisp 与仅限本机的 Wisp。
+  1024×768 欢迎页选择 Get started，均可看到 Ethernet Connected，随后停在
+  Can't reach Google。两次客户机日志均记录 `PSMDeviceStateRequest` 返回
+  `net::ERR_SOCKET_NOT_CONNECTED (-15)`。公共中继接收超过 11 MB，本机中继接收超过 7 MB。
+  尚未定位连接失败原因。未完成首次设置和桌面设置持久化验证。
+- 安装时 1280×900 切到 1024×768，可操作安装按钮。硬盘启动后切回 1280×900 可重绘，
+  但网络页文字与时钟出现局部残影。未在客户机运行 Canvas、WebGL、Three.js 或挂起恢复测试。
+  宿主短测不能替代 C5/C6。预设保持实验性。
+
+### 离线 GPU 验收
+
+在仓库根目录执行以下命令，构建只包含测试页面的 FAT16 U 盘。
+
+```sh
+npm install --prefix build/flex-test --ignore-scripts three@0.170.0
+node tests/app/flex_gpu_disk.mjs
+```
+
+安装完成、移除恢复介质并冷启动后，从 Devices 挂载 `build/flex-test/probes.img`。
+在客户机的文件管理器中用 Chrome 打开 `CANVAS.HTM` 和 `WEBGL.HTM`。
+后者内嵌 Three.js r170，默认预热 10 秒、测量 30 分钟，报告帧率、帧时间和可用的 JS 堆采样。
+另行记录客户机 `chrome://gpu`、宿主内存与 WebGPU 日志。页面通过只覆盖其中的图形用例。
+
+宿主测试页自检命令为 `node tests/app/browser_runner.mjs tests/app/flex_3d.html webgpu=1 smoke=1`。
+此模式只执行短时测试，不能用于通过 C6。测试结束可删除临时目录 `build/flex-test` 中生成的依赖和测试盘。

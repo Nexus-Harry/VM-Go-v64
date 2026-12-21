@@ -56,6 +56,7 @@ ci-tests: rust-test test-glbridge app-check platform-contract-tests ios-tests gl
 	node tests/rust/cvtpi2ps_x87.mjs
 	node tests/app/vm_config.mjs
 	node tests/app/presets.mjs
+	node tests/app/flex_image.mjs
 	node tests/app/machine_rules.mjs
 	node tests/android/library.mjs
 	TEST_RELEASE_BUILD=1 ./tests/uefi/shell.mjs
@@ -1112,6 +1113,8 @@ app-check: node_modules/.bin/tsc
 app-tests: app-shared-tests app-check app build/v86.wasm build/v86-debug.wasm build/v86-arm64.wasm build/libv86-debug.mjs
 	node tests/app/vm_config.mjs
 	node tests/app/presets.mjs
+	node tests/app/flex_image.mjs
+	node tests/app/browser_runner.mjs tests/app/flex_storage_test.html isolated=1 webgpu=1
 	node tests/app/browser_runner.mjs tests/app/store_test.html
 	node tests/app/disk_service_create.mjs
 	node tests/app/browser_runner.mjs tests/app/app_test.html page=index.html
