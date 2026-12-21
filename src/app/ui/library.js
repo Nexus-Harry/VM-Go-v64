@@ -16,6 +16,7 @@ import { probe, LOCAL_SERVICE } from "../disk_service_client.js";
 import { delete_state, hold_machine, running_machines, storage_space } from "../vm_state.js";
 import { reset_ios_data } from "../ios_import.js";
 import { MACHINE_TYPES } from "../../machine_options.js";
+import { recover_flex } from "../flex_import.js";
 import { recover_symbian_imports } from "../symbian_import.js";
 import { syborg_device, SYBORG_DEVICE } from "../../symbian/catalog.js";
 import { ios_saved_label } from "../../ios/catalog.js";
@@ -151,6 +152,7 @@ export async function open_library(root)
 {
     document.title = "Virtual machines - v86";
     const store = await VMStore.open();
+    await recover_flex(store).catch(error => console.warn("Flex import cleanup pending", error));
     await recover_symbian_imports(store).catch(error => console.warn("Firmware import cleanup will retry next time", error));
     let configs = await store.list();
     let service = await current_service(store);
@@ -173,6 +175,11 @@ export async function open_library(root)
     {
         const config = await open_wizard({ store, service, names: configs.map(c => c.name) });
         if(!config) return;
+        if(config.template === "chromeos_flex")
+        {
+            location.assign(location.pathname + "?vm=" + encodeURIComponent(config.id));
+            return;
+        }
         await reload(config.symbian ? config.id : (await store.put(config)).id);
     };
 
@@ -282,6 +289,24 @@ export async function open_library(root)
      */
     function summary(config)
     {
+        const flex_usb = config.template === "chromeos_flex" && config.usb?.disks.find(d => d.id === "flex");
+        const eject_flex = async () => {
+            const lock = await hold_machine(config.id);
+            if(!lock) return inform("Machine running", "Shut down ChromeOS Flex before removing the installer.");
+            try
+            {
+                await store.update(config.id, current => {
+                    if(current.suspended || current.modified !== config.modified || !current.usb)
+                        throw new Error("The machine changed. Refresh the library and shut down before removing the installer.");
+                    current.usb.disks = current.usb.disks.filter(d => d.id !== "flex");
+                    return current;
+                });
+                await reload(config.id);
+            }
+            catch(e) { await inform("Could not remove the installer", e.message); return; }
+            finally { lock.release(); }
+            location.assign(location.pathname + "?vm=" + encodeURIComponent(config.id));
+        };
         const power_on = () => window.open(location.pathname + "?vm=" + encodeURIComponent(config.id), "_blank");
         const rename = async () =>
         {
@@ -352,6 +377,8 @@ export async function open_library(root)
             running.has(config.id) ? h("p.note", null, "Running in another tab.") : null,
             unavailable ? h("p.note", null, "This machine type is unavailable in this version. You can still export its settings and browser disks.") : null,
             h("div.summary-actions", null,
+                flex_usb ? h("button#eject_flex", { onclick: eject_flex, disabled: !!config.suspended || running.has(config.id) },
+                    "Remove installer and boot from disk") : null,
                 h("button.primary#power_on", { onclick: power_on, disabled: unavailable }, config.suspended ? "Resume" : "Power on"),
                 config.suspended && !unavailable ? h("button#discard_state", { onclick: discard }, "Discard the suspended state…") : null,
                 h("button#edit_vm", { onclick: () => edit(config), disabled: unavailable }, "Edit settings…"),

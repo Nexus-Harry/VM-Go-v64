@@ -18,8 +18,8 @@ import { open_settings } from "./settings.js";
 import { PRESETS, preset, preset_config } from "../guest_presets.js";
 import { create_image, list_images, new_image_name } from "../disk_service_client.js";
 import { flex_entries } from "../flex_image.js";
-import { import_flex } from "../flex_import.js";
-import { create_disk, make_room, delete_disk } from "../browser_disks.js";
+import { create_flex } from "../flex_import.js";
+import { create_disk } from "../browser_disks.js";
 import { inspect_android_package, import_android_package, import_android_package_to_service, sort_android_files, hash_file, USERDATA_GIB,
     DEFAULT_USERDATA_GIB } from "../android_import.js";
 import { ANDROID_CATALOG } from "../android_catalog.js";
@@ -204,32 +204,19 @@ export function open_wizard(options)
             {
                 const abort = state.importing = new AbortController();
                 const entry = flex.entries[flex.index];
-                let usb, target;
                 render();
                 try
                 {
-                    const bytes = state.disk_mb * 1048576;
-                    await make_room(bytes + (entry.raw ? 0 : entry.size), /** @type {any} */ (options.store));
-                    if(!entry.raw)
-                    {
-                        usb = await import_flex(flex.file, entry, options.store, abort.signal,
-                            done => import_progress("Extracting USB disk " + Math.floor(100 * done / entry.size) + "%"));
-                        state.image = { kind: "browser", path: usb.path, size: usb.size };
-                    }
-                    else if(flex.handle && state.image?.kind === "file") state.image.handle = await options.store.put_handle(flex.handle);
-                    abort.signal.throwIfAborted();
-                    target = await create_disk(bytes, state.name, /** @type {any} */ (options.store));
-                    abort.signal.throwIfAborted();
-                    close(build(target.path));
+                    const saved = await create_flex(build(), flex.file, entry, flex.handle, options.store, abort.signal,
+                        done => import_progress("Extracting USB disk " + Math.floor(100 * done / entry.size) + "%"));
+                    close(saved);
                 }
                 catch(e)
                 {
                     state.importing = null;
                     state.progress = "";
                     state.error = abort.signal.aborted ? "Import cancelled" : e.message;
-                    if(target) await delete_disk(target.id);
-                    if(usb) await delete_disk(usb.id);
-                    select_flex(flex.index);
+                    render();
                 }
                 return;
             }
@@ -1051,7 +1038,7 @@ export function open_wizard(options)
                         h("button", { type: "button", onclick: () => close(null) }, "Cancel"),
                         h("button", { type: "button", disabled: state.step === 0, onclick: () => { state.step--; render(); } }, "Back"),
                         last ? [["ios", "symbian", "chromeos_flex"].includes(state.source) ? null : h("button", { type: "button", onclick: () => finish(true) }, "Customize hardware…"),
-                            h("button.primary", { type: "button", onclick: () => finish(false) }, "Finish")] :
+                            h("button.primary", { type: "button", onclick: () => finish(false) }, is_flex() ? "Create and boot" : "Finish")] :
                             h("button.primary", { type: "button", disabled: !!blocked, onclick: () => { state.step++; render(); } }, "Next")])));
             if(source_focus)
                 /** @type {HTMLElement | null} */ (element.querySelector(`[data-source-focus="${source_focus}"]`))?.focus({ preventScroll: true });

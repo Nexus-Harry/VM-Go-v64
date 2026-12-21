@@ -127,10 +127,15 @@ export async function make_room(size, prefs)
  */
 export async function create_disk(size, label, prefs)
 {
+    return create_reserved_disk(new_id(), size, label, prefs);
+}
+
+/** Create a new disk whose fresh id has already been recorded in an import journal. */
+export async function create_reserved_disk(id, size, label, prefs)
+{
     if(!Number.isSafeInteger(size) || size <= 0 || size % 512) throw new Error("A disk's size is a positive multiple of 512 bytes");
     await make_room(size, prefs);
     const dir = await disks_directory();
-    const id = new_id();
     const writable = await (await dir.getFileHandle(id + ".img", { create: true })).createWritable();
     await writable.truncate(size);
     await writable.close();
