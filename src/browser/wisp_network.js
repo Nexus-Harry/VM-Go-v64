@@ -78,6 +78,9 @@ WispNetworkAdapter.prototype.send_packet = function(data, type, stream_id) {
     }
     if(type === "DATA") stream.congestion--;
     this.wispws.send(data);
+    // CLOSE has no mandatory acknowledgement. Drop the closures retaining
+    // the TCP peer as soon as our final frame has been sent.
+    if(type === "CLOSE") delete this.connections[stream_id];
 };
 
 WispNetworkAdapter.prototype.process_incoming_wisp_frame = function(frame) {
@@ -91,8 +94,7 @@ WispNetworkAdapter.prototype.process_incoming_wisp_frame = function(frame) {
         case 2: // DATA
             if(this.connections[stream_id])
                 this.connections[stream_id].data_callback(frame.slice(5));
-            else
-                throw new Error("Got a DATA packet but stream not registered. ID: " + stream_id);
+            // Late in-flight DATA can cross our CLOSE.
             break;
         case 3: // CONTINUE
         {
@@ -249,8 +251,11 @@ WispNetworkAdapter.prototype.on_tcp_connection = function(conn)
 
     // WISP doesn't implement shutdown, use close as workaround
     conn.on_shutdown = () => {
-        if(conn.stream_id === undefined) conn.close();
-        else conn.on_close();
+        conn.on_close();
+        // Wisp has no half close. Finish delivering already buffered bytes,
+        // then send FIN without waiting for a second CLOSE from the relay.
+        conn.expire_if_stalled();
+        conn.close();
     };
 
     conn.accept();

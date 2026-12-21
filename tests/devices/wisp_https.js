@@ -60,3 +60,18 @@ assert.equal(sent, payload.length);
 ack(sent);
 assert.equal(packets.at(-1)[47] & 1, 1);
 console.log("PASS: Wisp deferred open, cumulative ACK, window, ring wrap and delayed FIN");
+
+// The guest closes while a response is queued. Even without a Wisp
+// acknowledgement, drain it, deliver FIN and retire the TCP tuple.
+const closing = setup(443);
+closing.ack(0, 65535, Uint8Array.of(1));
+closing.frames[0].data_callback(new Uint8Array(100000));
+const c = closing.conn;
+c.process({ tcp: { ack: true, ackn: 1338, seq: c.ack, fin: true, winsize: 65535 }, tcp_data: new Uint8Array() });
+assert.equal(closing.frames.at(-1).type, "CLOSE");
+assert.ok(c.in_active_close);
+for(let i = 0; i < 20 && c.pending; i++) closing.ack(c.seq - 1338 + c.pending);
+assert.equal(c.send_buffer.length, 0);
+assert.ok(c.send_buffer.buffer.length <= 65536);
+closing.ack(100001);
+assert.equal(c.net.tcp_conn.test, undefined);
