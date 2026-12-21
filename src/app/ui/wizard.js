@@ -423,6 +423,7 @@ export function open_wizard(options)
                 field("RAM (MiB)", "memory", 16, limits.max_memory, 16),
                 field("Disk size (GiB)", "gib", 1, 2048, 1),
                 h("p", null, "GPU · VirtIO-GPU + VirGL"),
+                h("p", null, "Network · E1000 via public Wisp relay"),
                 h("p.note", null, "Experimental. Recommended minimum: 4096 MiB RAM and 16 GiB storage. " +
                     "Install to the new empty disk in this browser. The recovery USB file stays unchanged.")];
         }

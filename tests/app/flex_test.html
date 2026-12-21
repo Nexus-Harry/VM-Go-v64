@@ -62,6 +62,7 @@ try
     const id = new URLSearchParams(frame.contentWindow.location.search).get("vm");
     const vm = await store.get(id);
     check(vm.template === "chromeos_flex" && vm.memory.mb === 4096 && vm.cpu.cores === 2, "configuration");
+    check(vm.network[0].backend === "wisp" && vm.network[0].relay_url.startsWith("wisps://"), "Wisp network");
     check(vm.disks[0].image.size === 32 * 2 ** 30 && vm.disks[0].disk_option === "read_write", "target");
     check(vm.usb.disks[0].image.kind === (/zip$/i.test(url) ? "browser" : "file") && vm.usb.disks[0].disk_option === "read_only", "source");
     log("Created " + id);

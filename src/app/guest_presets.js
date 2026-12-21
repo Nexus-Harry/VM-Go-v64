@@ -9,7 +9,7 @@
 import { default_vram_mb, new_config } from "./vm_config.js";
 import { DEFAULT_GLES_VERSION } from "../android/devices.js";
 import { Q35_PAGE_DEVICES } from "../browser/vm_options.js";
-import { fitted } from "./vm_model.js";
+import { BACKEND_URLS, fitted } from "./vm_model.js";
 
 /** @typedef {import("./vm_config.js").VMConfig} VMConfig */
 
@@ -299,6 +299,8 @@ export const PRESETS = [
         checklist: ["Shut down after installation, then remove the recovery USB disk before starting again."],
         hardware: c => {
             pc({ ...MODERN_WINDOWS_PC, memory: 4 * GB, adapter: "virtio_gpu", uefi: true })(c);
+            c.network[0].backend = "wisp";
+            c.network[0].relay_url = BACKEND_URLS.wisp.default;
             // Keep SMP on one JIT scheduler during OVMF boot, as in the C0 diagnostic.
             c.cpu.parallel = false;
             c.display.proxy = true;

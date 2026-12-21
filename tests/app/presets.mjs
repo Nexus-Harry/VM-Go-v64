@@ -25,13 +25,16 @@ function test(name, fn)
 const ENV = { debug: false, query_append: "", graphics_proxy: false, screen_container: undefined, file: () => new Blob([]) };
 const problems = c => check_config(c).map(p => p.path + ": " + p.message);
 
-test("ChromeOS Flex uses Q35, UEFI, extended RAM and automatic VirGL", () =>
+test("ChromeOS Flex uses Q35, UEFI, extended RAM, Wisp and automatic VirGL", () =>
 {
     const config = preset_config(preset("chromeos_flex"));
     const options = config_to_options(config, { ...ENV, graphics_proxy: true });
     assert.deepEqual([options.cpu_type, options.cpu_cores, options.machine_type, options.firmware.type,
         options.memory_size, options.extended_memory_size, options.graphics_adapter, options.usb.controller],
         ["x86_64", 2, "q35", "uefi", 2 ** 31, 2 ** 31, "virtio_gpu", "xhci"]);
+    assert.equal(config.network[0].backend, "wisp");
+    assert.equal(options.net_device.type, "e1000");
+    assert.equal(options.net_device.relay_url, "wisps://wisp.mercurywork.shop/v86/");
     assert.equal(config.display.proxy, true);
     assert.equal(config.display.vulkan, "none");
     assert.equal(options.graphics_adapter_test?.level, undefined);
