@@ -44,7 +44,7 @@ test("every preset: a valid configuration the library accepts, with its new disk
     }
     const unverified = PRESETS.filter(p => !p.verified).map(p => p.id);
     assert.deepEqual(unverified, ["windowsxp", "windowsxp_x64", "windowsvista_x64", "windowsvista_x86", "windows7", "windows7_x86", "windows81_x86",
-        "windows10_x64", "windows10_x86", "windows11", "android_x86_64", "android_x86", "other"]);
+        "windows10_x64", "windows10_x86", "windows11", "android_x86_64", "android_x86", "chromeos_flex", "other"]);
     console.log("    " + PRESETS.length + " presets, not verified: " + unverified.join(", "));
 });
 
@@ -97,7 +97,7 @@ test("the presets' hardware (the plan's table)", () =>
     }
     assert.equal(preset_config(preset("windowsnt4")).advanced.cpuid_level, 2);
     const other_tablets = PRESETS.filter(p => !p.edition && p.id !== "windows11" && preset_config(p).usb).map(p => p.id);
-    assert.deepEqual(other_tablets, ["linux", "linux64", "android_x86_64", "android_x86"]);
+    assert.deepEqual(other_tablets, ["linux", "linux64", "android_x86_64", "android_x86", "chromeos_flex"]);
     assert.deepEqual(["windowsxp", "windowsxp_x64", "linux", "linux64"].map(id => preset_config(preset(id)).usb.controller),
         ["ehci", "ehci", "xhci", "xhci"]);
 });

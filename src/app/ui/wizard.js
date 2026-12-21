@@ -11,6 +11,7 @@
 // its images as they are, booted by v64's bootloader with SwiftShader.
 
 import { h, replace, format_size } from "./dom.js";
+import { choices } from "../vm_model.js";
 import { image_picker } from "./image_picker.js";
 import { hardware_rows } from "./describe.js";
 import { open_settings } from "./settings.js";
@@ -37,6 +38,7 @@ import { MAX_ARRAY_BUFFER_SIZE_MB } from "../../browser/vm_options.js";
 const systems = new Map();
 for(const p of PRESETS)
 {
+    if(p.id === "chromeos_flex") continue;
     const name = p.edition?.system || p.name;
     if(!systems.has(name)) systems.set(name, []);
     systems.get(name).push(p);
@@ -52,6 +54,7 @@ const SOURCES = [
     ["android", "An Android image package (.zip)"],
     ["ios", "iOS (.ipsw)"],
     ["symbian", "Symbian"],
+    ["chromeos_flex", "ChromeOS Flex (x86_64)"],
     ["later", "Install the system later"],
 ];
 
@@ -96,6 +99,8 @@ export function open_wizard(options)
             /** @type {AbortController | null} the import going on (its Cancel) */
             importing: null,
         };
+        const flex = { cores: 2, memory: 4096, gib: 32, file: /** @type {File | null} */ (null) };
+        const is_flex = () => state.source === "chromeos_flex";
         const element = /** @type {HTMLDialogElement} */ (h("dialog.wizard-dialog", { "aria-label": "New virtual machine" }));
         const symbian_archive = /** @type {HTMLInputElement} */ (h("input", { type: "file", accept: ".zip,.rar,.7z",
             "aria-label": "Symbian firmware archive", "data-source-focus": "Symbian firmware archive" }));
@@ -109,7 +114,7 @@ export function open_wizard(options)
             element.close(); element.remove(); resolve(value);
         };
         element.addEventListener("cancel", e => { e.preventDefault(); if(state.importing) state.importing.abort(); else close(null); });
-        const step_titles = () => state.source === "symbian" ? ["Source", "Name", "Summary"] : state.source === "ios" ?
+        const step_titles = () => is_flex() ? ["Source", "Hardware", "Summary"] : state.source === "symbian" ? ["Source", "Name", "Summary"] : state.source === "ios" ?
             ["Source", "Name", !state.ios.profile || ios_creates_nand(state.ios.profile) ? "NAND" : "Storage", "Summary"] :
             ["Source", "System", "Name", "Hard disk", "Summary"];
 
@@ -152,6 +157,13 @@ export function open_wizard(options)
             }
             const p = /** @type {import("../guest_presets.js").Preset} */ (preset(state.preset));
             const config = preset_config(p, { name: state.name.trim() || p.name, notes: state.notes });
+            if(is_flex())
+            {
+                config.cpu.cores = flex.cores;
+                config.memory.mb = flex.memory;
+                if(config.usb && state.image) config.usb.disks = [{ id: "flex", image: state.image,
+                    disk_option: "read_only", disk_error: "stop", write_protected: false }];
+            }
             if(state.source === "cdrom" && state.image) config.cdrom.image = state.image;
             if(state.source === "floppy" && state.image) config.floppies = [{ slot: "fda", image: state.image, disk_option: "read_only" }];
             if(state.source === "direct")
@@ -316,9 +328,46 @@ export function open_wizard(options)
             close(config);
         };
 
+        function flex_picker()
+        {
+            return [h("input", { type: "file", accept: ".bin", "aria-label": "Flex recovery image", onchange: e => {
+                const file = e.target.files[0];
+                if(!file) return;
+                flex.file = file;
+                state.image = { kind: "file", name: file.name, size: file.size, last_modified: file.lastModified };
+                render();
+            } }), flex.file ? h("p", null, flex.file.name + " · " + format_size(flex.file.size)) : null];
+        }
+
+        function flex_hardware()
+        {
+            const limits = choices(build());
+            const field = (label, key, min, max, step) => h("label.field", null, label,
+                h("input", { type: "number", min, max, step, value: flex[key], "aria-label": label, oninput: e => {
+                    flex[key] = e.target.valueAsNumber;
+                    if(key === "gib") state.disk_mb = flex.gib * 1024;
+                    update_flex();
+                } }));
+            return [...name_step(), field("CPU cores", "cores", 1, limits.max_cores, 1),
+                field("RAM (MiB)", "memory", 16, limits.max_memory, 16),
+                field("Disk size (GiB)", "gib", 1, 2048, 1),
+                h("p", null, "GPU · VirtIO-GPU + VirGL"),
+                h("p.note", null, "Experimental. Recommended minimum: 4096 MiB RAM and 16 GiB storage. " +
+                    "Install to the new empty disk in this browser. The recovery USB file stays unchanged.")];
+        }
+
+        function update_flex()
+        {
+            const button = /** @type {HTMLButtonElement} */ (element.querySelector(".wizard-footer button.primary"));
+            const status = element.querySelector(".wizard-status");
+            const reason = ready();
+            button.disabled = !!reason;
+            if(status) status.textContent = reason;
+        }
+
         const source_step = () =>
         {
-            const mobile_picker = { android: android_picker, ios: ios_picker, symbian: symbian_picker }[state.source];
+            const mobile_picker = { chromeos_flex: flex_picker, android: android_picker, ios: ios_picker, symbian: symbian_picker }[state.source];
             const radios = SOURCES.map(([value, text]) => [h("label.check", null,
                 h("input", { type: "radio", name: "source", value, checked: state.source === value, onchange: () => {
                     if(state.source === "ios")
@@ -333,7 +382,15 @@ export function open_wizard(options)
                         state.symbian.report = null;
                     }
                     state.source = value; state.image = null; state.error = ""; state.progress = "";
-                    if(value !== "ios" && value !== "symbian") choose_preset(state.preset);
+                    if(is_flex())
+                    {
+                        choose_preset(value);
+                        state.disk = "new";
+                        state.disk_mb = flex.gib * 1024;
+                        flex.file = null;
+                    }
+                    else if(state.preset === "chromeos_flex") choose_preset("other");
+                    else if(value !== "ios" && value !== "symbian") choose_preset(state.preset);
                     if(value === "symbian" && state.symbian.file) void check_symbian_archive(state.symbian.file);
                     render();
                     /** @type {HTMLInputElement | null} */ (element.querySelector("input[name=source]:checked"))?.focus();
@@ -673,6 +730,7 @@ export function open_wizard(options)
             const name = /** @type {HTMLInputElement} */ (h("input", { type: "text", value: machine.name, size: 40, maxlength: 200, "aria-label": "Name" }));
             name.addEventListener("input", () => {
                 machine.name = name.value;
+                if(is_flex()) update_flex();
                 if(state.source === "symbian" || state.source === "ios")
                 {
                     const button = /** @type {HTMLButtonElement} */ (element.querySelector(".wizard-footer button.primary"));
@@ -829,6 +887,17 @@ export function open_wizard(options)
 
         const ready = () =>
         {
+            if(is_flex())
+            {
+                if(!state.image) return "Choose a recovery image";
+                if(state.step === 0) return "";
+                if(!state.name.trim()) return "Give the machine a name";
+                const limits = choices(build());
+                if(!Number.isInteger(flex.cores) || flex.cores < 1 || flex.cores > limits.max_cores) return "Check CPU cores";
+                if(!Number.isInteger(flex.memory) || flex.memory < 16 || flex.memory % 16 || flex.memory > limits.max_memory) return "Check RAM";
+                if(!Number.isInteger(flex.gib) || flex.gib < 1 || flex.gib > 2048) return "Check disk size";
+                return "";
+            }
             if(state.step === 0)
             {
                 if(state.source === "symbian")
@@ -875,7 +944,7 @@ export function open_wizard(options)
         {
             const source_focus = element.querySelector("[data-source-focus]:focus")?.getAttribute("data-source-focus");
             const steps = step_titles();
-            const body = (state.source === "symbian" ? [source_step, name_step, summary_step] :
+            const body = (is_flex() ? [source_step, flex_hardware, summary_step] : state.source === "symbian" ? [source_step, name_step, summary_step] :
                 state.source === "ios" ? [source_step, name_step, disk_step, summary_step] :
                 [source_step, system_step, name_step, disk_step, summary_step])[state.step]();
             const blocked = ready();
@@ -891,7 +960,7 @@ export function open_wizard(options)
                     state.importing ? h("button", { type: "button", onclick: () => state.importing && state.importing.abort() }, "Cancel import") : [
                         h("button", { type: "button", onclick: () => close(null) }, "Cancel"),
                         h("button", { type: "button", disabled: state.step === 0, onclick: () => { state.step--; render(); } }, "Back"),
-                        last ? [["ios", "symbian"].includes(state.source) ? null : h("button", { type: "button", onclick: () => finish(true) }, "Customize hardware…"),
+                        last ? [["ios", "symbian", "chromeos_flex"].includes(state.source) ? null : h("button", { type: "button", onclick: () => finish(true) }, "Customize hardware…"),
                             h("button.primary", { type: "button", onclick: () => finish(false) }, "Finish")] :
                             h("button.primary", { type: "button", disabled: !!blocked, onclick: () => { state.step++; render(); } }, "Next")])));
             if(source_focus)

@@ -21,7 +21,7 @@ import { fitted } from "./vm_model.js";
  * @property {string} guest the configuration's guest (its family)
  * @property {boolean} verified
  * @property {string} basis the document or test it rests on; for one not verified, the closest verified one
- * @property {Array<"cdrom" | "floppy" | "disk" | "direct" | "android">} install the ways to install it, the usual first:
+ * @property {Array<"cdrom" | "floppy" | "disk" | "direct" | "android" | "chromeos_flex">} install the ways to install it, the usual first:
  *     from a CD or a floppy, an existing hard disk image (Android's: its GPT disk, which its bootloader boots),
  *     a kernel and initrd (and its CD as a read-only disk), an Android image package (made into a disk)
  * @property {string} install_text
@@ -290,6 +290,17 @@ export const PRESETS = [
         disk_mb: 8 * GB, disk_location: "browser", checklist: ["Install to the hard disk from the ISO's menu (ext4, with GRUB)"],
         issues: ["Not tried on v64", "Graphics: virtio-gpu's 3D (virgl) or the guest's own software rendering"],
         hardware: pc(ANDROID_X86_PC),
+    },
+    {
+        id: "chromeos_flex", name: "ChromeOS Flex (x86_64)", guest: "linux", verified: false,
+        basis: "Installation and acceleration not verified: docs/plan/chromeos-flex-plan.md",
+        install: ["chromeos_flex"], install_text: "Boot the Reven recovery image as a USB disk.",
+        disk_mb: 32 * GB, disk_location: "browser", issues: ["Experimental. Installation and graphics are under test."],
+        checklist: ["Shut down after installation, then remove the recovery USB disk before starting again."],
+        hardware: c => {
+            pc({ ...MODERN_WINDOWS_PC, memory: 4 * GB, adapter: "virtio_gpu", uefi: true })(c);
+            c.display.proxy = true;
+        },
     },
     {
         id: "other", name: "Other", guest: "other", verified: false, basis: "the old page's machine without changes",
