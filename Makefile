@@ -857,6 +857,7 @@ devices-test: build/v86-debug.wasm
 	USE_VIRTIO=1 ./tests/devices/fetch_network.js
 	./tests/devices/fetch_network_post.js
 	node --test tests/devices/dns_doh.mjs
+	node tests/devices/wisp_https.js
 	./tests/devices/wisp_network.js
 	./tests/devices/virtio_balloon.js
 	./tests/devices/virtio_devices.js

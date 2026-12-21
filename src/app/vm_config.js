@@ -1206,6 +1206,7 @@ export function config_to_options(config, env)
         graphics_proxy: env.graphics_proxy,
         screen_container: env.screen_container,
     });
+    if(config.template === "chromeos_flex" && network?.backend === "wisp") options.net_device.defer_https = true;
     // (the firmware's boot options, which the old page does not have)
     if(machine.fastboot) options.fastboot = true;
     // (UEFI, likewise: OVMF in place of the BIOS images; on i440FX with

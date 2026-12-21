@@ -27,6 +27,7 @@ export function WispNetworkAdapter(wisp_url, bus, config)
 
     config = config || {};
     this.bus = bus;
+    this.defer_https = !!config["defer_https"];
     this.id = config.id || 0;
     this.router_mac = new Uint8Array((config.router_mac || "52:54:0:1:2:3").split(":").map(function(x) { return parseInt(x, 16); }));
     this.router_ip = new Uint8Array((config.router_ip || "192.168.86.1").split(".").map(function(x) { return parseInt(x, 10); }));
@@ -189,14 +190,34 @@ WispNetworkAdapter.prototype.destroy = function()
 
 /**
  * @param {TCPConnection} conn
- * @param {Uint8Array} packet
  */
-WispNetworkAdapter.prototype.on_tcp_connection = function(conn, packet)
+WispNetworkAdapter.prototype.on_tcp_connection = function(conn)
 {
-    conn.stream_id = this.last_stream++;
+    // A slow guest can spend most of the server's idle timeout between
+    // the virtual SYN and its first TLS bytes. Only defer client-first
+    // connections. Other protocols may require a greeting from the server.
+    const deferred = this.defer_https && conn.sport === 443;
+    const connect = () => {
+        conn.stream_id = this.last_stream++;
+        this.send_wisp_frame({
+            type: "CONNECT",
+            stream_id: conn.stream_id,
+            hostname: conn.psrc.join("."),
+            port: conn.sport,
+            data_callback: (data) => {
+                conn.write(data);
+            },
+            close_callback: (data) => {
+                conn.close();
+            }
+        });
+    };
+    if(deferred) conn.max_segments = 6;
+    else connect();
 
     conn.on("data", data => {
         if(data.length !== 0) {
+            if(conn.stream_id === undefined) connect();
             this.send_wisp_frame({
                 type: "DATA",
                 stream_id: conn.stream_id,
@@ -206,6 +227,7 @@ WispNetworkAdapter.prototype.on_tcp_connection = function(conn, packet)
     });
 
     conn.on_close = () => {
+        if(conn.stream_id === undefined) return;
         this.send_wisp_frame({
             type: "CLOSE",
             stream_id: conn.stream_id,
@@ -214,20 +236,10 @@ WispNetworkAdapter.prototype.on_tcp_connection = function(conn, packet)
     };
 
     // WISP doesn't implement shutdown, use close as workaround
-    conn.on_shutdown = conn.on_close;
-
-    this.send_wisp_frame({
-        type: "CONNECT",
-        stream_id: conn.stream_id,
-        hostname: packet.ipv4.dest.join("."),
-        port: conn.sport,
-        data_callback: (data) => {
-            conn.write(data);
-        },
-        close_callback: (data) => {
-            conn.close();
-        }
-    });
+    conn.on_shutdown = () => {
+        if(conn.stream_id === undefined) conn.close();
+        else conn.on_close();
+    };
 
     conn.accept();
     return true;

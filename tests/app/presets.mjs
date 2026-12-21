@@ -33,6 +33,7 @@ test("ChromeOS Flex uses Q35, UEFI, extended RAM, Wisp and automatic VirGL", () 
         options.memory_size, options.extended_memory_size, options.graphics_adapter, options.usb.controller],
         ["x86_64", 2, "q35", "uefi", 2 ** 31, 2 ** 31, "virtio_gpu", "xhci"]);
     assert.equal(config.network[0].backend, "wisp");
+    assert.equal(options.net_device.defer_https, true);
     assert.equal(options.net_device.type, "e1000");
     assert.equal(options.net_device.relay_url, "wisps://wisp.mercurywork.shop/v86/");
     assert.equal(config.display.proxy, true);
