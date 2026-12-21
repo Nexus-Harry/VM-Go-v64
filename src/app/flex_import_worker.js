@@ -2,7 +2,7 @@ import { zip_stream } from "../android/zip.js";
 import { check_flex, file_reader } from "./flex_image.js";
 
 let cancelled = false;
-self.onmessage = async ({ data }) => {
+globalThis.onmessage = async ({ data }) => {
     if(data.cancel) { cancelled = true; return; }
     const { file, entry, id } = data;
     let handle;
@@ -22,14 +22,14 @@ self.onmessage = async ({ data }) => {
                 at += bytes.length;
                 if(at >= next)
                 {
-                    self.postMessage({ progress: at });
+                    globalThis.postMessage({ progress: at });
                     next = at + (32 << 20);
                 }
             });
         }
         finally { stream.close(); }
         await check_flex(await handle.getFile());
-        self.postMessage({ done: true });
+        globalThis.postMessage({ done: true });
     }
-    catch(e) { self.postMessage({ error: e.message }); }
+    catch(e) { globalThis.postMessage({ error: e.message }); }
 };

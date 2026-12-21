@@ -41,7 +41,7 @@ async function journal()
 async function recover(dir, store)
 {
     const pending = [];
-    for await(const name of dir.keys()) if(/^[a-f0-9-]{36}$/.test(name)) pending.push(name);
+    for await (const name of dir.keys()) if(/^[a-f0-9-]{36}$/.test(name)) pending.push(name);
     if(!pending.length) return;
     const images = (await store.list()).flatMap(config_images);
     for(const id of pending)

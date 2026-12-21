@@ -84,7 +84,7 @@ assert.equal(c.net.tcp_conn.test, undefined);
 const remote = setup(80);
 remote.ack(0);
 remote.frames[0].data_callback(new Uint8Array(100000));
-const originalTimeout = globalThis.setTimeout;
+const original_timeout = globalThis.setTimeout;
 const timers = [];
 try
 {
@@ -99,6 +99,6 @@ try
 }
 finally
 {
-    globalThis.setTimeout = originalTimeout;
+    globalThis.setTimeout = original_timeout;
 }
 console.log("PASS: Wisp releases stalled downloads after either endpoint closes");

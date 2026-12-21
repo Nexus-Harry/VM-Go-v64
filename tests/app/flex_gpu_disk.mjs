@@ -13,6 +13,6 @@ const { outputFiles } = await build({
     stdin: { contents: html.match(script)[1], resolveDir: "tests/app" },
     bundle: true, format: "esm", write: false, minify: true, target: "es2022",
 });
-const page = html.replace(script, () => '<script type="module">' + outputFiles[0].text + '</script>');
+const page = html.replace(script, () => '<script type="module">' + outputFiles[0].text + "</script>");
 files["WEBGL.HTM"] = Buffer.from(page);
 fs.writeFileSync("build/flex-test/probes.img", make_fat16(files));
