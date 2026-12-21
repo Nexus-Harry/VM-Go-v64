@@ -1,0 +1,83 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Flex C5 · Canvas 2D and pointer</title>
+<style>
+body { color:#eee; background:#171923; font:16px system-ui; text-align:center; margin:55px auto; min-height:160vh }
+button { position:fixed; width:54px; height:44px; background:#fde047; border:0; font:bold 17px system-ui }
+button:disabled { background:#4ade80; color:black }
+canvas { max-width:95vw; border:1px solid #fff }
+pre { white-space:pre-wrap }
+</style>
+<h2>ChromeOS Flex · C5</h2>
+<canvas width="600" height="300"></canvas>
+<pre id="result"></pre>
+<p id="geometry"></p>
+<p>Click all four corners. Resize, scroll, cover and uncover the window.</p>
+<p>Verify sharp text, a continuous gradient, and one moving white bar.</p>
+<script type="module">
+const result = document.querySelector("#result"), canvas = document.querySelector("canvas");
+const ctx = canvas.getContext("2d");
+const points = new Set();
+function geometry()
+{
+    document.querySelector("#geometry").textContent = "Screen " + screen.width + " × " + screen.height +
+        " · Viewport " + innerWidth + " × " + innerHeight + " · DPR " + devicePixelRatio + " · Corners " + points.size + "/4";
+}
+for(const [x, y] of [["left", "top"], ["right", "top"], ["left", "bottom"], ["right", "bottom"]])
+{
+    const button = document.createElement("button");
+    button.style[x] = button.style[y] = "0";
+    button.textContent = String(document.querySelectorAll("button").length + 1);
+    button.onclick = e => {
+        if(!e.isTrusted || !e.detail) return;
+        points.add(button);
+        button.disabled = true;
+        geometry();
+    };
+    document.body.append(button);
+}
+addEventListener("resize", geometry);
+geometry();
+function rect(color, x, y, w, h)
+{
+    ctx.fillStyle = color;
+    ctx.fillRect(x, y, w, h);
+}
+function probe(x, y, expected)
+{
+    const value = ctx.getImageData(x, y, 1, 1).data;
+    if([...expected, 255].some((v, i) => Math.abs(v - value[i]) > 2))
+        throw new Error([x, y] + " expected " + expected + " got " + value);
+}
+try
+{
+    rect("black", 0, 0, 600, 300);
+    rect("red", 0, 0, 200, 100);
+    rect("rgba(0,0,255,0.5)", 100, 0, 200, 100);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(300, 0, 100, 100);
+    ctx.clip();
+    rect("lime", 0, 0, 600, 100);
+    ctx.restore();
+    ctx.drawImage(canvas, 0, 0, 100, 100, 500, 0, 100, 100);
+    const gradient = ctx.createLinearGradient(0, 0, 600, 0);
+    gradient.addColorStop(0, "black");
+    gradient.addColorStop(1, "white");
+    rect(gradient, 0, 100, 600, 80);
+    ctx.fillStyle = "white";
+    ctx.font = "27px sans-serif";
+    ctx.fillText("Flex 2D · Aa 0123456789 · 中文", 24, 225);
+    [[255,0,0], [127,0,128], [0,0,128], [0,255,0], [0,0,0], [255,0,0]].forEach((v, i) => probe(50 + 100 * i, 50, v));
+    probe(300, 140, [128,128,128]);
+    function frame(t)
+    {
+        rect("black", 0, 250, 600, 50);
+        rect("white", Math.round(280 + 280 * Math.sin(t / 500)), 252, 40, 44);
+        requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+    result.textContent = "PASS Canvas pixels (7 probes, tolerance 2). Pointer and display require visual checks.";
+}
+catch(e) { result.textContent = "FAIL " + e.message; }
+</script>
