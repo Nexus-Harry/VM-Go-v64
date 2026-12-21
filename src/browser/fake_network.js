@@ -1440,7 +1440,7 @@ TCPConnection.prototype.on_close = function() {
     // forward RST event from guest device to network adapter
 };
 
-// With both ends closing the guest can disappear before the last ACK.
+// The guest can disappear before the last ACK, even if the relay closes first.
 // Keep the drain alive as long as acknowledgements make progress.
 TCPConnection.prototype.expire_if_stalled = function() {
     const seq = this.seq;

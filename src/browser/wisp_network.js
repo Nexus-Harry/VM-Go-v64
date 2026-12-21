@@ -211,6 +211,13 @@ WispNetworkAdapter.prototype.on_tcp_connection = function(conn)
     // the virtual SYN and its first TLS bytes. Only defer client-first
     // connections. Other protocols may require a greeting from the server.
     const deferred = this.defer_https && conn.sport === 443;
+    // Either endpoint can close first. Keep delivering queued data while
+    // the guest acknowledges it, but bound the lifetime of stalled queues.
+    const finish = () => {
+        if(conn.in_active_close) return;
+        conn.expire_if_stalled();
+        conn.close();
+    };
     const connect = () => {
         conn.stream_id = this.last_stream++;
         this.send_wisp_frame({
@@ -221,9 +228,7 @@ WispNetworkAdapter.prototype.on_tcp_connection = function(conn)
             data_callback: (data) => {
                 conn.write(data);
             },
-            close_callback: (data) => {
-                conn.close();
-            }
+            close_callback: finish
         });
     };
     if(deferred) conn.max_segments = 6;
@@ -252,10 +257,7 @@ WispNetworkAdapter.prototype.on_tcp_connection = function(conn)
     // WISP doesn't implement shutdown, use close as workaround
     conn.on_shutdown = () => {
         conn.on_close();
-        // Wisp has no half close. Finish delivering already buffered bytes,
-        // then send FIN without waiting for a second CLOSE from the relay.
-        conn.expire_if_stalled();
-        conn.close();
+        finish();
     };
 
     conn.accept();
