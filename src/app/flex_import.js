@@ -64,20 +64,22 @@ export async function create_flex(config, file, entry, handle, store, signal, pr
     return navigator.locks.request(lock, { signal }, async () => {
         const dir = await journal();
         const disk = config.disks[0], usb = config.usb.disks[0];
-        const target = await reserve_disk(disk.image.size + (entry.raw ? 0 : entry.size), store);
+        // Chrome can report usage + 10 GiB even when a 32 GiB sparse truncate succeeds.
+        // Check the extraction budget and let OPFS decide the actual target allocation.
+        const target = await reserve_disk(0, store);
         const source = entry.raw ? null : await reserve_disk(entry.size);
         const ids = source ? [target.id, source.id] : [target.id];
         try
         {
             for(const id of ids) await dir.getFileHandle(id, { create: true });
+            signal.throwIfAborted();
+            await create_reserved_disk(target.id, disk.image.size, config.name);
             if(source)
             {
                 const image = await import_flex(file, entry, source.id, signal, progress);
                 usb.image = { kind: "browser", path: image.path, size: image.size };
             }
             else if(handle) usb.image.handle = await store.put_handle(handle);
-            signal.throwIfAborted();
-            await create_reserved_disk(target.id, disk.image.size, config.name);
             disk.image.path = target.path;
             signal.throwIfAborted();
             const saved = await store.put(config);

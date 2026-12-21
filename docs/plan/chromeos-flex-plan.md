@@ -157,3 +157,13 @@ v64 的 WebGPU 渲染。分别收集两端的证据，避免把宿主支持 WebG
   运行 `node tests/x64/chromeos_flex.mjs /path/to/reven.bin`，使用 RAM 写入层。
   OVMF 自动选择 Boot0001 USB，成功打开 crdybootx64.efi 和签名。设备报告
   `virgl43-hostmem`。该诊断只验证启动路径，安装持久化和客户机加速仍需另测。
+
+- C1–C4：入口、自动解压、挂载与移除已实现。Chrome 159 实测空站点报告 10 GiB 配额，
+  实际能创建 32 GiB 稀疏盘。目标盘根据 OPFS 实际分配结果判断，解压副本单独检查配额。
+  两个虚拟核默认在同一调度线程运行，避免本机多线程 OVMF 启动阶段约 2.5 MIPS 的低速。
+- 实测 `node tests/app/flex_image.mjs`、`tests/app/presets.mjs`、`tests/app/vm_config.mjs` 通过。
+  通过 `node tests/app/browser_runner.mjs tests/app/flex_storage_test.html isolated=1 webgpu=1`
+  验证保存失败回滚、空间不足、中断恢复和移除安装介质。向导 dialog、linux、uefi、ios_dialog、
+  android_x86 回归通过。真实 ZIP 流式解压与 BIN 逐字节匹配（9,523,261,952 字节）。
+  用 `tests/app/flex_test.html isolated=1 webgpu=1 image=/build/flex-test/reven.zip` 和同名 BIN
+  分别验证向导创建配置并启动模拟器。此项不证明已进入安装器或安装后可冷启动。

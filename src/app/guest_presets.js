@@ -299,6 +299,8 @@ export const PRESETS = [
         checklist: ["Shut down after installation, then remove the recovery USB disk before starting again."],
         hardware: c => {
             pc({ ...MODERN_WINDOWS_PC, memory: 4 * GB, adapter: "virtio_gpu", uefi: true })(c);
+            // Keep SMP on one JIT scheduler during OVMF boot, as in the C0 diagnostic.
+            c.cpu.parallel = false;
             c.display.proxy = true;
         },
     },
