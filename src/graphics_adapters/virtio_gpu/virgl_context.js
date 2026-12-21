@@ -1317,7 +1317,24 @@ VirglContext.prototype.blit = function(sub, p)
     const dst_level = p[4], src_level = p[13];
     if(src.nr_samples > 1 && dst.nr_samples <= 1)
     {
-        // a multisample resolve
+        // Only the updated rectangle of a transient MSAA attachment is valid.
+        // Preserve the rest of the single-sample destination.
+        if(dx === sx && dy === sy && dw === sw && dh === sh && dw > 0 && dh > 0)
+        {
+            const clip = p[0] & 1 << 10;
+            const l = Math.max(dx, clip ? p[1] & 0xFFFF : 0);
+            const t = Math.max(dy, clip ? p[1] >>> 16 : 0);
+            const r = Math.min(dx + dw, clip ? p[2] & 0xFFFF : dst.width);
+            const b = Math.min(dy + dh, clip ? p[2] >>> 16 : dst.height);
+            const layers = Math.min(dd, sd, dst.array_size - dz, src.array_size - sz);
+            if(r <= l || b <= t || dz < 0 || sz < 0 || layers <= 0 || dst_level > dst.last_level) return;
+            for(let i = 0; i < layers; i++)
+            {
+                sub.gx(GX.RESOLVE_RECT, [p[3], dst_level + (dz + i) * (dst.last_level + 1), p[12], sz + i, l, t, r, b]);
+            }
+            this.virgl.wrote(dst);
+            return;
+        }
         const info = virgl_format(p[5]);
         sub.dx(C.SVGA_3D_CMD_DX_RESOLVE_COPY, [p[3], dst_level, p[12], src_level, info ? info.svga : 0]);
     }

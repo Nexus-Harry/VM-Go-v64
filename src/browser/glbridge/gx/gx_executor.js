@@ -29,7 +29,7 @@
         SURFACE_DEFINE: 1, SURFACE_DESTROY: 2, SURFACE_UPLOAD: 3, SURFACE_READBACK: 4,
         CONTEXT_DEFINE: 5, CONTEXT_DESTROY: 6, SHADER_CODE: 7, DX: 8, SURFACE_COPY: 9, QUERY_END: 10,
         COTABLE_RESET: 11, SURFACE_STRETCH: 12, SURFACE_IMPORT: 13, SURFACE_EXPORT: 14, CLEAR_RTV_INTEGER: 15,
-        SURFACE_PRESENT: 16,
+        SURFACE_PRESENT: 16, RESOLVE_RECT: 17,
     };
 
     // SVGA_3D_CMD_DX_* (svga3d_cmd.h)
@@ -272,6 +272,7 @@
                 }
                 case GX.SURFACE_UPLOAD: return this.upload(b);
                 case GX.SURFACE_READBACK: return this.readback(b);
+                case GX.RESOLVE_RECT: return this.resolve(b[0], b[1], b[2], b[3], b.subarray(4, 8));
                 case GX.SURFACE_PRESENT: return this.present(b);
                 case GX.CONTEXT_DEFINE: this.contexts.set(b[0], new GXContext(b[0])); return;
                 case GX.CONTEXT_DESTROY: this.contexts.delete(b[0]); return;
@@ -1272,7 +1273,7 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> 
         }
 
         /** A multisampled (supersampled) surface into one that is not: each pixel the mean of its samples */
-        resolve(dst, dstSub, src, srcSub) {
+        resolve(dst, dstSub, src, srcSub, rect) {
             const D = this.surfaces.get(dst), S = this.surfaces.get(src);
             if (!D || !S || !D.texture || !S.texture || S.ss[0] <= 1 || D.ss[0] !== 1) return;
             this.primary(S, false);
@@ -1316,8 +1317,12 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> 
                 loadOp: "load", storeOp: "store" }] });
             pass.setPipeline(pipeline);
             pass.setBindGroup(0, group);
-            pass.setScissorRect(0, 0, Math.min(level.width, S.width), Math.min(level.height, S.height));
-            pass.draw(4);
+            const width = Math.min(level.width, S.width), height = Math.min(level.height, S.height);
+            const [l, t, r, b] = rect || [0, 0, width, height];
+            if (r > l && b > t && l < width && t < height) {
+                pass.setScissorRect(l, t, Math.min(r, width) - l, Math.min(b, height) - t);
+                pass.draw(4);
+            }
             pass.end();
         }
 

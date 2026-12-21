@@ -43,6 +43,7 @@ export const GX = {
     // surface's rectangle copied on the GPU into the page's screen, at (dx, dy)
     // of a screen of width x height; sid 0 hides it again
     SURFACE_PRESENT: 16,    // sid, x, y, w, h, dx, dy, width, height
+    RESOLVE_RECT: 17,       // dst, dst subresource, src, src layer, left, top, right, bottom
 };
 
 /** VX batch header magic: "VX10" (Venus's Vulkan, on WebGPU: vx/vx_executor.js) */
