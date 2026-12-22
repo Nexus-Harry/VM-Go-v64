@@ -120,22 +120,24 @@ class GrowableRingbuffer
 
     /**
      * @param {Uint8Array} dst_array
+     * @param {number=} offset bytes already sent but not yet acknowledged
      */
-    peek(dst_array)
+    peek(dst_array, offset = 0)
     {
-        const length = Math.min(this.length, dst_array.length);
+        const length = Math.min(this.length - offset, dst_array.length);
         if(length) {
             const buffer = this.buffer;
             const capacity = buffer.length;
-            const new_tail = this.tail + length;
+            const tail = (this.tail + offset) % capacity;
+            const new_tail = tail + length;
             if(new_tail > capacity) {
                 const buf_len_left = new_tail % capacity;
-                const buf_len_right = capacity - this.tail;
-                dst_array.set(buffer.subarray(this.tail));
+                const buf_len_right = capacity - tail;
+                dst_array.set(buffer.subarray(tail));
                 dst_array.set(buffer.subarray(0, buf_len_left), buf_len_right);
             }
             else {
-                dst_array.set(buffer.subarray(this.tail, new_tail));
+                dst_array.set(buffer.subarray(tail, new_tail));
             }
         }
         return length;
@@ -152,6 +154,10 @@ class GrowableRingbuffer
         if(length) {
             this.tail = (this.tail + length) % this.buffer.length;
             this.length -= length;
+            if(!this.length && this.buffer.length > 65536) {
+                this.buffer = new Uint8Array(2048);
+                this.tail = this.head = 0;
+            }
         }
         return length;
     }
@@ -257,7 +263,9 @@ function handle_fake_tcp(packet, adapter)
     if(packet.tcp.syn && !packet.tcp.ack) {
         if(adapter.tcp_conn[tuple]) {
             dbg_log("SYN to already opened port", LOG_FETCH);
-            delete adapter.tcp_conn[tuple];
+            const previous = adapter.tcp_conn[tuple];
+            previous.on_close();
+            previous.release();
         }
 
         let conn = new TCPConnection(adapter);
@@ -1102,8 +1110,11 @@ export function TCPConnection(adapter)
     this.net = adapter; // The adapter is stored here
     this.send_buffer = new GrowableRingbuffer(2048, 0);
     this.send_chunk_buf = new Uint8Array(TCP_PAYLOAD_SIZE);
+    this.max_segments = 1;
+    this.pending = 0;
     this.in_active_close = false;
     this.delayed_send_fin = false;
+    this.close_timer = null;
     this.delayed_state = undefined;
     this.events_handlers = {};
 }
@@ -1280,7 +1291,7 @@ TCPConnection.prototype.process = function(packet) {
             this.last_received_ackn = packet.tcp.ackn;
             this.send_buffer.remove(n_ack);
             this.seq += n_ack;
-            this.pending = false;
+            this.pending = this.max_segments === 1 ? 0 : Math.max(0, this.pending - n_ack);
 
             if(this.delayed_send_fin && !this.send_buffer.length) {
                 // dbg_log(`TCP[${this.tuple}]: sending delayed FIN from active close in state "${this.state}", next "${this.delayed_state}"`, LOG_FETCH);
@@ -1429,8 +1440,19 @@ TCPConnection.prototype.on_close = function() {
     // forward RST event from guest device to network adapter
 };
 
+// The guest can disappear before the last ACK, even if the relay closes first.
+// Keep the drain alive as long as acknowledgements make progress.
+TCPConnection.prototype.expire_if_stalled = function() {
+    const seq = this.seq;
+    this.close_timer = setTimeout(() => {
+        if(this.seq === seq) this.release();
+        else this.expire_if_stalled();
+    }, 60000);
+};
+
 TCPConnection.prototype.release = function() {
-    if(this.net.tcp_conn[this.tuple]) {
+    clearTimeout(this.close_timer);
+    if(this.net.tcp_conn[this.tuple] === this) {
         // dbg_log(`TCP[${this.tuple}]: connection closed in state "${this.state}"`, LOG_FETCH);
         this.state = TCP_STATE_CLOSED;
         delete this.net.tcp_conn[this.tuple];
@@ -1438,14 +1460,20 @@ TCPConnection.prototype.release = function() {
 };
 
 TCPConnection.prototype.pump = function() {
-    if(this.send_buffer.length && !this.pending) {
-        const data = this.send_chunk_buf;
-        const n_ready = this.send_buffer.peek(data);
+    // Keep unacknowledged bytes in the ring. Each segment in the window
+    // starts after the outstanding prefix, including after a partial ACK.
+    const data = this.send_chunk_buf;
+    if(this.max_segments === 1 && this.pending) return;
+    const limit = this.max_segments === 1 ? data.length :
+        Math.min(this.max_segments * data.length, this.last.tcp.winsize);
+    while(this.pending < Math.min(limit, this.send_buffer.length)) {
+        const n = this.send_buffer.peek(data.subarray(0, limit - this.pending), this.pending);
         const reply = this.ipv4_reply();
+        reply.tcp.seq += this.pending;
         reply.tcp.psh = true;
-        reply.tcp_data = data.subarray(0, n_ready);
+        reply.tcp_data = data.subarray(0, n);
+        this.pending += n;
         this.net.receive(make_packet(this.net.eth_encoder_buf, reply));
-        this.pending = true;
     }
 };
 

@@ -40,7 +40,7 @@ const ios9_graphics = read_graphics_asset(root, "13G37");
 // (Makefile, PAGES_BUILD)
 const FILES = [
     "index.html", "manifest.json", "192.png", "LICENSE", "src/app/app.css", "src/app/xterm.css",
-    "build/v86_app.js", "build/v86_app.js.map", "build/android-import-worker.js", "build/android-import-worker.js.map",
+    "build/v86_app.js", "build/v86_app.js.map", "build/flex-import-worker.js", "build/flex-import-worker.js.map", "build/android-import-worker.js", "build/android-import-worker.js.map",
     "build/ios-import-worker.js", "build/ios-import-worker.js.map", "build/ios-install-worker.js", "build/ios-install-worker.js.map", "build/libv86.mjs", "build/cpu-worker.js", "build/vcpu-worker.js", "build/xterm.js",
     "build/symbian-import-worker.js", "build/symbian-import-worker.js.map",
     "build/symbian-archive.js", "build/symbian-archive.wasm", "build/symbian-archive-LICENSE.txt",

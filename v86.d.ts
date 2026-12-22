@@ -475,6 +475,8 @@ type V86NetworkDevice =
          * @see {@link https://github.com/speedyHKjournalist/v64/blob/master/docs/networking.md#backend-url-schemes} for backend URL schemes
          */
         relay_url?: string;
+        /** Wisp: open port 443 streams on first payload and pipeline replies for slow guests. */
+        defer_https?: boolean;
 
         /**
          * Network id, all v86 network instances with the same id share the same network namespace.
@@ -1486,6 +1488,9 @@ export class V86 {
      * Restart (force a reboot).
      */
     restart(): Promise<void>;
+
+    /** Whether the display adapter has a host 3D renderer after emulator-ready. */
+    has_adapter_renderer(): boolean;
 
     /**
      * Press the ACPI power button. A running ACPI guest gets a power button

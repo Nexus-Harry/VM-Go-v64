@@ -1,0 +1,89 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ChromeOS Flex wizard acceptance</title>
+<!-- node tests/app/browser_runner.mjs tests/app/flex_test.html isolated=1 webgpu=1 image=/build/flex-test/reven.zip -->
+<pre id="log"></pre><pre id="result"></pre>
+<iframe width="1280" height="900"></iframe>
+<script type="module">
+import { VMStore } from "../../src/app/vm_store.js";
+const params = new URLSearchParams(location.search);
+const frame = document.querySelector("iframe");
+const log = msg => document.querySelector("#log").textContent += msg + "\n";
+const check = (ok, msg) => { if(!ok) throw new Error(msg); };
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+const doc = () => frame.contentDocument;
+const find = selector => doc().querySelector(selector);
+async function until(f, label, timeout = 30000)
+{
+    const start = performance.now();
+    while(!f())
+    {
+        const error = find(".wizard-status.error");
+        if(error) throw new Error(error.innerText);
+        check(performance.now() - start < timeout, label + " " + doc().body.innerText.slice(-320));
+        await wait(100);
+    }
+    return f();
+}
+const next = () => find(".wizard-footer button.primary:not(:disabled)").click();
+try
+{
+    const url = params.get("image");
+    check(url && url.startsWith("/build/"), "Supply the local recovery image URL in image=");
+    const store = await VMStore.open();
+    const root = await navigator.storage.getDirectory();
+    const file = await root.getFileHandle(url.split("/").pop(), { create: true });
+    const response = await fetch(url);
+    check(response.ok, "Missing test media");
+    await response.body.pipeTo(await file.createWritable());
+    log("Local media prepared");
+    frame.src = "/index.html";
+    (await until(() => find("#new_vm"), "library")).click();
+    await until(() => find("input[value=chromeos_flex]"), "source");
+    const radio = find("input[value=chromeos_flex]");
+    const sources = Array.from(doc().querySelectorAll("input[name=source]"), e => e.value);
+    check(sources.slice(sources.indexOf("symbian"), sources.indexOf("symbian") + 3).join() === "symbian,chromeos_flex,later", "order");
+    frame.contentWindow.showOpenFilePicker = async () => [file];
+    radio.click();
+    find(".wizard-source button").click();
+    await until(() => find(".wizard-footer button.primary:not(:disabled)"), "inspect");
+    next();
+    check(find(".wizard-body").innerText.includes("VirtIO-GPU + VirGL") && !find(".wizard-body select"), "fixed GPU");
+    const cores = find('[aria-label="CPU cores"]');
+    cores.value = "0";
+    cores.dispatchEvent(new Event("input"));
+    check(find(".wizard-footer button.primary").disabled, "invalid cores");
+    cores.value = "2";
+    cores.dispatchEvent(new Event("input"));
+    next();
+    log("Confirmed " + find(".wizard-body").innerText);
+    next();
+    await until(() => frame.contentWindow.location.search.includes("vm="), "create and boot", 480000);
+    const id = new URLSearchParams(frame.contentWindow.location.search).get("vm");
+    const vm = await store.get(id);
+    check(vm.template === "chromeos_flex" && vm.memory.mb === 4096 && vm.cpu.cores === 2, "configuration");
+    check(vm.network[0].backend === "wisp" && vm.network[0].relay_url.startsWith("wisps://"), "Wisp network");
+    check(vm.disks[0].image.size === 32 * 2 ** 30 && vm.disks[0].disk_option === "read_write", "target");
+    check(vm.usb.disks[0].image.kind === (/zip$/i.test(url) ? "browser" : "file") && vm.usb.disks[0].disk_option === "read_only", "source");
+    log("Created " + id);
+    await until(() => frame.contentWindow.v86_console?.emulator, "emulator", 60000);
+    log("Emulator started");
+    if(params.has("observe"))
+    {
+        for(let i = 0; i < Number(params.get("observe")); i++)
+        {
+            await wait(10000);
+            const emulator = frame.contentWindow.v86_console.emulator;
+            log("Running " + await emulator.get_instruction_counter() + " " + doc().body.innerText.slice(-130));
+            const shot = await emulator.screen_make_screenshot();
+            if(shot?.src)
+            {
+                const blob = await (await fetch(shot.src)).blob();
+                await fetch("/__test_file?name=flex-screen.png", { method: "POST", body: blob });
+            }
+        }
+    }
+    document.querySelector("#result").textContent = "PASS Flex wizard and launch";
+}
+catch(e) { document.querySelector("#result").textContent = "FAIL " + e.stack; }
+</script>

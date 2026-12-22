@@ -1,0 +1,41 @@
+// Synthetic installer and ZIP64 metadata. No Google binaries required.
+import assert from "node:assert/strict";
+import { gpt_layout, gpt_writes } from "../../src/android/gpt.js";
+import { put16, put32 } from "../../src/android/bytes.js";
+import { flex_entries, file_reader } from "../../src/app/flex_image.js";
+import { zip_stream } from "../../src/android/zip.js";
+import { make_zip } from "../android/fixtures.mjs";
+
+const { partitions, disk_size } = gpt_layout(["STATE", "KERN-A", "ROOT-A", "EFI-SYSTEM"].map(name => ({ name, size: 1 << 20 })));
+const data = new Uint8Array(disk_size);
+for(const { offset, bytes } of gpt_writes(disk_size, partitions)) data.set(bytes, offset);
+const b = data.subarray(partitions[3].start);
+put16(b, 11, 512);
+b[13] = 1;
+put16(b, 14, 1);
+b[16] = 1;
+put16(b, 17, 16);
+put16(b, 22, 1);
+["EFI        ", "BOOT       ", "BOOTX64 EFI"].forEach((name, i) => {
+    const dir = b.subarray(1024 + 512 * i);
+    dir.set(new TextEncoder().encode(name));
+    dir[11] = i < 2 ? 16 : 32;
+    put16(dir, 26, i + 2);
+});
+put32(b, 2560 + 60, 128);
+put32(b, 2688, 0x4550);
+put16(b, 2692, 0x8664);
+const disk = () => new File([data], "test.bin");
+assert.equal((await flex_entries(disk()))[0].raw, true);
+await assert.rejects(flex_entries(new File([data.slice(0, -1)], "test.bin")), /Incomplete/);
+await assert.rejects(flex_entries(new File([data.slice(0, 3 << 20)], "test.bin")), /partition/);
+const zip = new File([make_zip([{ name: "one.bin", data }, { name: "two.BIN", data }], true)], "test.bin.zip");
+const entries = await flex_entries(zip);
+assert.equal(entries.length, 2);
+assert.equal(await zip_stream(file_reader(zip), entries[1], () => {}), disk_size);
+await assert.rejects(zip_stream(file_reader(zip), { ...entries[0], crc32: 0 }, () => {}), /CRC/);
+put16(b, 2692, 0xaa64);
+await assert.rejects(flex_entries(disk()), /x86-64/);
+data[512] = 0;
+await assert.rejects(flex_entries(disk()), /GPT/);
+console.log("PASS Flex image, EFI architecture, GPT bounds, ZIP64 selection and CRC");

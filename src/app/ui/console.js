@@ -719,6 +719,11 @@ function console_ui(layout, emulator, ctx)
     emulator.add_listener("emulator-ready", () =>
     {
         ctx.set_status("Running");
+        if(ctx.config?.template === "chromeos_flex" && ctx.config.display.adapter === "virtio_gpu" &&
+            !emulator.has_adapter_renderer())
+        {
+            void inform("ChromeOS Flex · 2D only", "VirGL 3D acceleration is unavailable. Check WebGPU support and restart the virtual machine.");
+        }
         if(ctx.query_args?.has("c")) setTimeout(() => emulator.keyboard_send_text(ctx.query_args.get("c") + "\n"), 25);
         if(ctx.query_args?.has("s")) setTimeout(() => emulator.serial0_send(ctx.query_args.get("s") + "\n"), 25);
         if(ctx.query_args?.has("theatre") && bool_arg(ctx.query_args.get("theatre"))) set_theatre(true);

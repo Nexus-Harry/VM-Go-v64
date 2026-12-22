@@ -300,7 +300,9 @@ export function capset(id, gl43, buffer_storage)
     bytes.set(name.subarray(0, 63), 696);
     f32(760, 16);               // max_anisotropy
     u32(764, 16);               // max_texture_samplers
-    mask(768, render);          // supported_multisample_formats
+    // Mesa checks this mask before testing the binding, including depth/stencil.
+    // GX supersamples both attachments. ANGLE requires 4x for ES3 depth formats.
+    mask(768, render.map((bits, i) => bits | depth[i]));
     for(let i = 0; i < 6; i++) u32(832 + i * 4, 65536);  // max_const_buffer_size
     u32(856, 0);                // num_video_caps
     u32(1372, 65536);           // max_uniform_block_size

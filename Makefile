@@ -56,6 +56,7 @@ ci-tests: rust-test test-glbridge app-check platform-contract-tests ios-tests gl
 	node tests/rust/cvtpi2ps_x87.mjs
 	node tests/app/vm_config.mjs
 	node tests/app/presets.mjs
+	node tests/app/flex_image.mjs
 	node tests/app/machine_rules.mjs
 	node tests/android/library.mjs
 	TEST_RELEASE_BUILD=1 ./tests/uefi/shell.mjs
@@ -588,7 +589,7 @@ run: browser build/v86.wasm
 
 # The VM manager as a static site in build/pages (tools/pages_dist.mjs, for
 # Cloudflare Pages: .github/workflows/pages.yml, docs/vm-manager.md)
-PAGES_BUILD=build/v86_app.js build/android-import-worker.js build/ios-import-worker.js build/ios-install-worker.js build/symbian-import-worker.js build/libv86.mjs build/cpu-worker.js build/vcpu-worker.js build/xterm.js \
+PAGES_BUILD=build/v86_app.js build/flex-import-worker.js build/android-import-worker.js build/ios-import-worker.js build/ios-install-worker.js build/symbian-import-worker.js build/libv86.mjs build/cpu-worker.js build/vcpu-worker.js build/xterm.js \
 	build/v86.wasm build/v86-fallback.wasm build/v86-parallel.wasm \
 	build/v86-arm64.wasm build/v86-arm64-fallback.wasm build/v86-arm64-parallel.wasm $(DEVICE_PLUGINS)
 .PHONY: pages
@@ -847,6 +848,8 @@ devices-test: build/v86-debug.wasm
 	./tests/devices/virtio_gpu_gfxstream_vk.js
 	./tests/devices/gfxstream_protocol.js
 	./tests/devices/virgl_tgsi.js
+	node tests/devices/virgl_transfer.js
+	node tests/devices/virgl_resolve.js
 	./tests/devices/vmware_backdoor.js
 	./tests/devices/mmio_ram.js
 	./tests/devices/virtio_9p.js
@@ -855,6 +858,8 @@ devices-test: build/v86-debug.wasm
 	USE_VIRTIO=1 ./tests/devices/fetch_network.js
 	./tests/devices/fetch_network_post.js
 	node --test tests/devices/dns_doh.mjs
+	node tests/devices/wisp_https.js
+	node tests/devices/wisp_reconnect.js
 	./tests/devices/wisp_network.js
 	./tests/devices/virtio_balloon.js
 	./tests/devices/virtio_devices.js
@@ -988,12 +993,16 @@ node_modules/.bin/esbuild node_modules/.bin/tsc: package.json package-lock.json
 	touch node_modules/.bin/esbuild node_modules/.bin/tsc
 
 .PHONY: app app-check
-app: symbian-assets build/v86_app.js build/android-import-worker.js build/ios-import-worker.js build/ios-install-worker.js build/symbian-import-worker.js build/libv86.mjs build/cpu-worker.js build/vcpu-worker.js build/v86-arm64-parallel.wasm ios-install-assets ios-graphics-assets ios-graphics-assets-n94
+app: symbian-assets build/v86_app.js build/flex-import-worker.js build/android-import-worker.js build/ios-import-worker.js build/ios-install-worker.js build/symbian-import-worker.js build/libv86.mjs build/cpu-worker.js build/vcpu-worker.js build/v86-arm64-parallel.wasm ios-install-assets ios-graphics-assets ios-graphics-assets-n94
 
 build/v86_app.js: $(APP_FILES) node_modules/.bin/esbuild
 	mkdir -p build
 	node_modules/.bin/esbuild src/app/main.js --bundle --format=esm --target=es2022 --minify --sourcemap \
 		--external:v86 --outfile=build/v86_app.js --log-level=warning
+
+build/flex-import-worker.js: src/app/flex_import_worker.js src/app/flex_image.js $(wildcard src/android/*.js) node_modules/.bin/esbuild
+	mkdir -p build
+	node_modules/.bin/esbuild $< --bundle --format=esm --target=es2022 --minify --sourcemap --outfile=$@ --log-level=warning
 
 # the Android importer's worker (src/app/android_import.js starts it): the
 # image library of src/android/ and a browser disk's sync access handle
@@ -1108,6 +1117,8 @@ app-check: node_modules/.bin/tsc
 app-tests: app-shared-tests app-check app build/v86.wasm build/v86-debug.wasm build/v86-arm64.wasm build/libv86-debug.mjs
 	node tests/app/vm_config.mjs
 	node tests/app/presets.mjs
+	node tests/app/flex_image.mjs
+	node tests/app/browser_runner.mjs tests/app/flex_storage_test.html isolated=1 webgpu=1
 	node tests/app/browser_runner.mjs tests/app/store_test.html
 	node tests/app/disk_service_create.mjs
 	node tests/app/browser_runner.mjs tests/app/app_test.html page=index.html

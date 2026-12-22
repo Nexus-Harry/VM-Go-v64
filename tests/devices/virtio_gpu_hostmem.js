@@ -160,7 +160,7 @@ function submit(bytes)
     write32(q.desc, REQUEST); write32(q.desc + 4, 0); write32(q.desc + 8, bytes.length);
     cpu.write8(q.desc + 12, 1); cpu.write8(q.desc + 14, 1);
     for(let i = 0; i < 64; i += 4) write32(REPLY + i, 0xDEADBEEF);
-    write32(q.desc + 16, REPLY); write32(q.desc + 20, 0); write32(q.desc + 24, 64);
+    write32(q.desc + 16, REPLY); write32(q.desc + 20, 0); write32(q.desc + 24, 2048);
     cpu.write8(q.desc + 28, 2);
     write32(q.avail + 4 + (q.avail_idx % q.size) * 2, 0);
     q.avail_idx = q.avail_idx + 1 & 0xFFFF;
@@ -183,6 +183,23 @@ const command = (type, ...values) => {
 const OK = 0x1100, OK_MAP_INFO = 0x1106, ERR_INVALID_PARAMETER = 0x1205, ERR_INVALID_RESOURCE_ID = 0x1203;
 /** SUBMIT_3D of virgl commands */
 const submit_3d = (...words) => command(0x0207, words.length * 4, 0, ...words);
+
+// GET_CAPSET(VIRGL2): Mesa applies the MSAA mask to depth/stencil as well
+// as color. Missing 4x support on a required depth format limits ANGLE to ES2.
+assert.equal(command(0x0109, 2, 2), 0x1103, "GET_CAPSET VIRGL2");
+const capability = offset => read32(REPLY + 24 + offset) >>> 0;
+assert.equal(capability(284), 4, "4x MSAA");
+for(const format of [16, 18, 19, 21, 126])
+{
+    const bit = 1 << (format & 31), word = (format >> 5) * 4;
+    assert.ok(capability(132 + word) & bit, "depth/stencil format " + format);
+    assert.ok(capability(768 + word) & bit, "multisample depth/stencil " + format);
+    assert.equal(capability(68 + word) & bit, 0, "not a color attachment");
+}
+for(let i = 0; i < 64; i += 4)
+{
+    assert.equal(capability(768 + i), (capability(68 + i) | capability(132 + i)) >>> 0, "only supported targets");
+}
 
 assert.equal(command(0x0200, 0, 0), OK, "CTX_CREATE");
 assert.equal(submit_3d(), OK, "an empty SUBMIT_3D");

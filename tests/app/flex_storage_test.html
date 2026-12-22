@@ -1,0 +1,61 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Flex storage rollback and USB removal</title>
+<script type="importmap">{"imports":{"v86":"/build/libv86.mjs"}}</script>
+<pre id="result"></pre>
+<iframe></iframe>
+<script type="module">
+import { create_flex, recover_flex } from "../../src/app/flex_import.js";
+import { preset, preset_config } from "../../src/app/guest_presets.js";
+import { VMStore } from "../../src/app/vm_store.js";
+import { list_disks, create_disk, disk_id } from "../../src/app/browser_disks.js";
+
+const check = (ok, msg) => { if(!ok) throw new Error(msg); };
+const size = 16 << 20;
+const config = () => {
+    const c = preset_config(preset("chromeos_flex"));
+    c.disks = [{ slot: "hda", image: { kind: "browser", path: "", size }, disk_option: "read_write", disk_error: "stop" }];
+    c.usb.disks.push({ id: "flex", image: { kind: "file", name: "fixture.bin", last_modified: 0, size },
+        disk_option: "read_only", disk_error: "stop", write_protected: false });
+    return c;
+};
+try
+{
+    const store = await VMStore.open();
+    check(!(await store.list()).length && !(await list_disks()).length, "Use a fresh browser profile");
+    const cancel = new AbortController();
+    const start = (db, entry = { raw: true }) => create_flex(config(), new File([], "fixture.bin"), entry, null, db, cancel.signal, () => {});
+    let failed = false;
+    const broken = { get_pref: async () => true, list: () => store.list(), put: async () => { throw new Error("Save failed"); } };
+    try { await start(broken); } catch(e) { failed = e.message === "Save failed"; }
+    check(failed && !(await list_disks()).length, "rollback after save error");
+    failed = false;
+    try { await start(store, { size: Number.MAX_SAFE_INTEGER }); } catch(e) { failed = /needs/.test(e.message); }
+    check(failed && !(await list_disks()).length, "quota rejection");
+    const saved = await start(store);
+    const id = disk_id(saved.disks[0].image.path);
+    const spare = await create_disk(size, "Interrupted install");
+    const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle("v86-flex-pending");
+    for(const name of [id, spare.id]) await dir.getFileHandle(name, { create: true });
+    await recover_flex(store);
+    const disks = await list_disks();
+    check(disks.length === 1 && disks[0].id === id, "recovery protects saved disk");
+    const frame = document.querySelector("iframe");
+    frame.src = "/index.html";
+    const until = async predicate => {
+        for(let i = 0; i < 300; i++)
+        {
+            const value = predicate();
+            if(value) return value;
+            await new Promise(r => setTimeout(r, 50));
+        }
+        throw new Error("Timeout " + frame.contentDocument.body.innerText.slice(-200));
+    };
+    (await until(() => frame.contentDocument.querySelector("#eject_flex"))).click();
+    await until(() => frame.contentWindow.location.search.includes(saved.id));
+    const detached = await store.get(saved.id);
+    check(!detached.usb.disks.length && disk_id(detached.disks[0].image.path) === id, "detached installer only");
+    document.querySelector("#result").textContent = "PASS Flex rollback, quota, recovery, detach and restart";
+}
+catch(e) { document.querySelector("#result").textContent = "FAIL " + e.stack; }
+</script>

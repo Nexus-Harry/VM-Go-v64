@@ -20,13 +20,14 @@ import { BusConnector } from "../bus.js";
  */
 export function WispNetworkAdapter(wisp_url, bus, config)
 {
-    this.register_ws(wisp_url);
     this.last_stream = 1;
     this.connections = {0: {congestion: 0}};
-    this.congested_buffer = [];
+    this.reconnect_timer = null;
+    this.register_ws(wisp_url);
 
     config = config || {};
     this.bus = bus;
+    this.defer_https = !!config["defer_https"];
     this.id = config.id || 0;
     this.router_mac = new Uint8Array((config.router_mac || "52:54:0:1:2:3").split(":").map(function(x) { return parseInt(x, 16); }));
     this.router_ip = new Uint8Array((config.router_ip || "192.168.86.1").split(".").map(function(x) { return parseInt(x, 10); }));
@@ -54,24 +55,32 @@ WispNetworkAdapter.prototype.register_ws = function(wisp_url) {
         this.process_incoming_wisp_frame(new Uint8Array(event.data));
     };
     this.wispws.onclose = () => {
-        setTimeout(() => {
+        // Stream IDs and flow-control credits belong to one WebSocket.
+        // Never replay an old stream on the new connection.
+        const previous = this.connections;
+        this.connections = {0: {congestion: 0}};
+        this.reconnect_timer = setTimeout(() => {
+            this.reconnect_timer = null;
             this.register_ws(wisp_url);
-        }, 10000); // wait 10s before reconnecting
+        }, 10000);
+        for(const stream of Object.values(previous)) stream.close_callback?.(0x03);
     };
 };
 
 WispNetworkAdapter.prototype.send_packet = function(data, type, stream_id) {
-    if(this.connections[stream_id]) {
-        if(this.connections[stream_id].congestion > 0) {
-            if(type === "DATA") {
-                this.connections[stream_id].congestion--;
-            }
-            this.wispws.send(data);
-        } else {
-            this.connections[stream_id].congested = true;
-            this.congested_buffer.push({data: data, type: type});
-        }
+    const stream = this.connections[stream_id];
+    if(!stream || !this.wispws) return;
+    if(this.wispws.readyState !== WebSocket.OPEN || !this.connections[0].congestion ||
+        stream.queue.length || type === "DATA" && !stream.congestion)
+    {
+        stream.queue.push({data, type});
+        return;
     }
+    if(type === "DATA") stream.congestion--;
+    this.wispws.send(data);
+    // CLOSE has no mandatory acknowledgement. Drop the closures retaining
+    // the TCP peer as soon as our final frame has been sent.
+    if(type === "CLOSE") delete this.connections[stream_id];
 };
 
 WispNetworkAdapter.prototype.process_incoming_wisp_frame = function(frame) {
@@ -85,23 +94,27 @@ WispNetworkAdapter.prototype.process_incoming_wisp_frame = function(frame) {
         case 2: // DATA
             if(this.connections[stream_id])
                 this.connections[stream_id].data_callback(frame.slice(5));
-            else
-                throw new Error("Got a DATA packet but stream not registered. ID: " + stream_id);
+            // Late in-flight DATA can cross our CLOSE.
             break;
         case 3: // CONTINUE
-            if(this.connections[stream_id]) {
-                this.connections[stream_id].congestion = view.getUint32(5, true);
-            }
-
-            if(this.connections[stream_id].congested) {
-                const buffer = this.congested_buffer.slice(0);
-                this.congested_buffer.length = 0;
-                this.connections[stream_id].congested = false;
-                for(const packet of buffer) {
-                    this.send_packet(packet.data, packet.type, stream_id);
-                }
+        {
+            const credit = view.getUint32(5, true);
+            if(!this.connections[stream_id]) break;
+            if(stream_id === 0) this.connections[0].congestion = credit;
+            // The initial CONTINUE also unblocks streams created while
+            // connecting. Later credits only release their own stream.
+            const ids = stream_id ? [stream_id] : Object.keys(this.connections).map(Number);
+            for(const id of ids)
+            {
+                if(!id) continue;
+                const stream = this.connections[id];
+                stream.congestion = credit;
+                const queue = stream.queue;
+                stream.queue = [];
+                for(const packet of queue) this.send_packet(packet.data, packet.type, id);
             }
             break;
+        }
         case 4: // CLOSE
             if(this.connections[stream_id])
                 this.connections[stream_id].close_callback(view.getUint8(5));
@@ -153,6 +166,7 @@ WispNetworkAdapter.prototype.send_wisp_frame = function(frame_obj) {
             this.connections[frame_obj.stream_id] = {
                 data_callback: frame_obj.data_callback,
                 close_callback: frame_obj.close_callback,
+                queue: [],
                 congestion: this.connections[0].congestion
             };
             break;
@@ -179,6 +193,7 @@ WispNetworkAdapter.prototype.send_wisp_frame = function(frame_obj) {
 
 WispNetworkAdapter.prototype.destroy = function()
 {
+    clearTimeout(this.reconnect_timer);
     if(this.wispws) {
         this.wispws.onmessage = null;
         this.wispws.onclose = null;
@@ -189,14 +204,39 @@ WispNetworkAdapter.prototype.destroy = function()
 
 /**
  * @param {TCPConnection} conn
- * @param {Uint8Array} packet
  */
-WispNetworkAdapter.prototype.on_tcp_connection = function(conn, packet)
+WispNetworkAdapter.prototype.on_tcp_connection = function(conn)
 {
-    conn.stream_id = this.last_stream++;
+    // A slow guest can spend most of the server's idle timeout between
+    // the virtual SYN and its first TLS bytes. Only defer client-first
+    // connections. Other protocols may require a greeting from the server.
+    const deferred = this.defer_https && conn.sport === 443;
+    // Either endpoint can close first. Keep delivering queued data while
+    // the guest acknowledges it, but bound the lifetime of stalled queues.
+    const finish = () => {
+        if(conn.in_active_close) return;
+        conn.expire_if_stalled();
+        conn.close();
+    };
+    const connect = () => {
+        conn.stream_id = this.last_stream++;
+        this.send_wisp_frame({
+            type: "CONNECT",
+            stream_id: conn.stream_id,
+            hostname: conn.psrc.join("."),
+            port: conn.sport,
+            data_callback: (data) => {
+                conn.write(data);
+            },
+            close_callback: finish
+        });
+    };
+    if(deferred) conn.max_segments = 6;
+    else connect();
 
     conn.on("data", data => {
         if(data.length !== 0) {
+            if(conn.stream_id === undefined) connect();
             this.send_wisp_frame({
                 type: "DATA",
                 stream_id: conn.stream_id,
@@ -206,6 +246,7 @@ WispNetworkAdapter.prototype.on_tcp_connection = function(conn, packet)
     });
 
     conn.on_close = () => {
+        if(conn.stream_id === undefined) return;
         this.send_wisp_frame({
             type: "CLOSE",
             stream_id: conn.stream_id,
@@ -214,20 +255,10 @@ WispNetworkAdapter.prototype.on_tcp_connection = function(conn, packet)
     };
 
     // WISP doesn't implement shutdown, use close as workaround
-    conn.on_shutdown = conn.on_close;
-
-    this.send_wisp_frame({
-        type: "CONNECT",
-        stream_id: conn.stream_id,
-        hostname: packet.ipv4.dest.join("."),
-        port: conn.sport,
-        data_callback: (data) => {
-            conn.write(data);
-        },
-        close_callback: (data) => {
-            conn.close();
-        }
-    });
+    conn.on_shutdown = () => {
+        conn.on_close();
+        finish();
+    };
 
     conn.accept();
     return true;
