@@ -1,24 +1,42 @@
-<!doctype html>
+
+<!DOCTYPE html>
 <html lang="en">
-<meta charset="utf-8">
-<title>v86</title>
-<meta name="viewport" content="width=device-width,initial-scale=1,interactive-widget=resizes-content">
-<meta name="description" content="Virtual machines in your browser: make one, install a system from a CD or floppy, start it again later">
-<link rel="manifest" href="manifest.json">
-<link rel="icon" type="image/png" href="192.png">
-<link rel="apple-touch-icon" href="192.png">
-<!-- the VM manager (docs/plan/vm-manager-plan.md) -->
-<script type="importmap">{ "imports": { "v86": "./build/libv86.mjs?98e7110c2" } }</script>
-<link rel="stylesheet" href="src/app/app.css?98e7110c2">
-<script type="module" src="build/v86_app.js?98e7110c2"></script>
+<head>
+    <meta charset="utf-8">
+    <title>VM Go</title>
+
+    <meta name="viewport"
+          content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+
+    <meta name="description"
+          content="VM Go - Create, manage and run virtual machines.">
+
+    <meta name="theme-color" content="#161b22">
+
+    <link rel="manifest" href="manifest.json">
+    <link rel="icon" type="image/png" href="192.png">
+    <link rel="apple-touch-icon" href="192.png">
+
+    <!-- VM Go emulator engine: v64 -->
+    <script type="importmap">
+    {
+        "imports": {
+            "v86": "./build/libv86.mjs?98e7110c2"
+        }
+    }
+    </script>
+
+    <!-- VM Go styling -->
+    <link rel="stylesheet" href="src/app/app.css?98e7110c2">
+
+    <!-- VM Go application -->
+    <script type="module"
+            src="build/v86_app.js?98e7110c2">
+    </script>
+</head>
+
 <body>
-<div id="app"></div>
-<footer>
-    <a href="debug.html">Debug page</a>
-    &mdash;
-    <a href="app_debug.html">Debug build</a>
-    &mdash;
-    <a href="https://github.com/speedyHKjournalist/v64/blob/master/Readme.md">Readme</a>
-    &mdash;
-    <code>Version: <a id="version" href="https://github.com/speedyHKjournalist/v64/commits/98e7110c2">98e7110c2</a> (Feb 16, 2021 12:02)</code>
-</footer>
+    <!-- VM Go application interface -->
+    <div id="app"></div>
+</body>
+</html>
