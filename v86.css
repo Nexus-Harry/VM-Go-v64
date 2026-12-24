@@ -1,75 +1,324 @@
+
 @import url("src/app/xterm.css");
 
-#log, #runtime_infos, #serial, #filesystem_panel, #debug_panel {
-    font-family: DejaVu Sans Mono, monospace;
-    font-size: 13px;
-    border: 1px solid #333;
-    background-color: #000;
-    padding: 4px;
-    color: #fff;
+/* =================================
+   VM GO THEME
+   ================================= */
+
+:root {
+    color-scheme: dark;
+    --bg: #161b22;
+    --panel: #1e242d;
+    --panel-hover: #252d39;
+    --border: #2d3643;
+    --accent: #6c63ff;
+    --accent-hover: #7c75ff;
+    --text: #e6edf3;
+    --muted: #9ba7b4;
+    --terminal: #0d1117;
 }
+
+* {
+    box-sizing: border-box;
+    border-radius: 0 !important;
+}
+
+body {
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+    padding: 10px;
+    margin: 0;
+    font-family: "Segoe UI", Arial, sans-serif;
+}
+
+a {
+    color: #a99fff;
+    text-decoration: none;
+    cursor: pointer;
+}
+
+a:hover {
+    color: white;
+}
+
+/* =================================
+   TERMINAL AND DEBUG PANELS
+   ================================= */
+
+#log,
+#runtime_infos,
+#serial,
+#filesystem_panel,
+#debug_panel {
+    font-family: "DejaVu Sans Mono", monospace;
+    font-size: 13px;
+    border: 1px solid var(--border);
+    background: var(--terminal);
+    padding: 4px;
+    color: var(--text);
+}
+
+#log {
+    height: 100px;
+    width: 550px;
+}
+
+#debug_panel {
+    white-space: pre;
+    float: left;
+}
+
+#serial {
+    margin: 0;
+}
+
+#serial:focus {
+    outline: 1px solid var(--accent);
+}
+
+#terminal {
+    max-width: 1024px;
+}
+
+/* =================================
+   VM SCREEN
+   ================================= */
+
+#screen_container {
+    float: left;
+    margin-right: 10px;
+    margin-bottom: 10px;
+    outline: 1px solid var(--border);
+    background: #000;
+}
+
 #screen_container:fullscreen {
     display: flex !important;
     align-items: center;
     justify-content: center;
 }
+
 #screen_container:fullscreen #vga {
     width: auto !important;
     height: 100% !important;
 }
-#runtime_infos, #filesystem_panel {
+
+#screen {
+    white-space: pre;
+    position: relative;
+    font-family: "Liberation Mono",
+        "DejaVu Sans Mono",
+        "Courier New", monospace;
+    font-weight: bold;
+    font-size: 15px;
+    line-height: normal;
+}
+
+#screen,
+#vga {
+    transform-origin: top left;
+}
+
+#vga {
+    background: #000;
+    touch-action: none;
+}
+
+/* =================================
+   VM CONFIGURATION
+   ================================= */
+
+#runtime_infos,
+#filesystem_panel {
     float: left;
     width: 250px;
     margin-bottom: 7px;
     margin-right: 7px;
     padding-bottom: 7px;
 }
-#log {
-    height: 100px;
-    width: 550px;
-}
-#debug_panel {
-    white-space: pre;
-    float: left;
-}
-#serial {
-    margin: 0;
-}
-#serial:focus {
-    outline: 1px solid rgb(229, 151, 0);
-}
-#screen {
-    white-space: pre;
-    position: relative;
-    font-family: Liberation Mono, DejaVu Sans Mono, Courier New, monospace;
-    font-weight: bold;
-    font-size: 15px;
-    line-height: normal;
-}
-#screen, #vga {
-    -webkit-transform-origin: top left;
-    -moz-transform-origin: top left;
-    transform-origin: top left;
-}
-#vga {
-    background-color: #000;
-    touch-action: none;
-}
+
 #runtime_options {
     padding-bottom: 1.5em;
 }
-body {
-    background-color: #111;
-    color: #fff;
-    line-height: 1.5;
-    padding: 10px;
-    font-family: sans-serif;
-}
-a {
-    color: wheat;
-    text-decoration: none;
+
+#start_emulation {
+    padding: 8px 20px;
+    font-size: 16px;
+    font-weight: bold;
+    background: var(--accent);
+    color: white;
+    border: 1px solid var(--accent);
     cursor: pointer;
 }
+
+#start_emulation:hover {
+    background: var(--accent-hover);
+}
+
+#setup_error {
+    color: #ff7070;
+    font-weight: bold;
+    background: var(--panel);
+    border: 1px solid #813b3b;
+    padding: 8px 18px;
+}
+
+#config_link {
+    font-weight: bold;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    padding: 8px 18px;
+}
+
+/* =================================
+   OPERATING SYSTEM LIST
+   ================================= */
+
+#oses a {
+    color: var(--text);
+}
+
+#oses a span:nth-child(1) {
+    font-weight: bold;
+    color: #b3aaff;
+}
+
+#oses .th {
+    font-weight: bold;
+    color: var(--muted);
+}
+
+#oses a.tr:hover {
+    background: var(--panel-hover);
+}
+
+#oses a span:nth-child(2) {
+    text-align: right;
+}
+
+.table {
+    display: table;
+}
+
+.th {
+    display: table-header-group;
+}
+
+.tr {
+    display: table-row;
+}
+
+.tr > span {
+    display: table-cell;
+    padding: 2px 5px;
+    white-space: nowrap;
+}
+
+#oses span:nth-child(10) {
+    white-space: normal;
+}
+
+/* =================================
+   RESPONSIVE LAYOUT
+   ================================= */
+
+@media (max-width: 1250px) {
+    #oses span:nth-child(9) {
+        display: none;
+    }
+}
+
+@media (max-width: 1150px) {
+    #oses span:nth-child(8),
+    #oses span:nth-child(7) {
+        display: none;
+    }
+}
+
+@media (max-width: 1050px) {
+    #oses span:nth-child(5),
+    #oses span:nth-child(6) {
+        display: none;
+    }
+}
+
+@media (max-width: 850px) {
+    #oses span:nth-child(4) {
+        display: none;
+    }
+}
+
+@media (max-width: 750px) {
+    #oses .th span:nth-child(10) {
+        display: none;
+    }
+
+    #oses span:nth-child(1),
+    #oses span:nth-child(2),
+    #oses span:nth-child(3),
+    #oses span:nth-child(3) div {
+        display: inline;
+    }
+
+    #oses span:nth-child(2),
+    #oses span:nth-child(3) {
+        font-size: smaller;
+    }
+
+    #oses span:nth-child(10) {
+        display: block;
+        padding-bottom: 10px;
+    }
+}
+
+/* =================================
+   INPUTS
+   ================================= */
+
+label {
+    user-select: none;
+    white-space: nowrap;
+}
+
+input,
+select,
+textarea {
+    background: var(--panel);
+    color: var(--text);
+    border: 1px solid var(--border);
+    padding: 5px;
+    font: inherit;
+}
+
+input:focus,
+select:focus,
+textarea:focus {
+    outline: 1px solid var(--accent);
+}
+
+input[type="checkbox"] {
+    vertical-align: middle;
+    position: relative;
+    bottom: 1px;
+    margin: 0;
+    accent-color: var(--accent);
+}
+
+input[type="number"] {
+    width: 75px;
+}
+
+#filter label {
+    background: var(--panel-hover);
+    border: 1px solid var(--border);
+    padding: 2px 4px;
+}
+
+/* =================================
+   MOBILE KEYBOARD
+   ================================= */
+
 .phone_keyboard {
     width: 0;
     height: 0;
@@ -82,127 +331,19 @@ a {
     white-space: nowrap;
     overflow: hidden;
 }
-h4 {
-    margin: 0 0 9px 0;
-}
-#start_emulation {
-    padding: 6px 18px;
-    font-size: 16px;
-    font-weight: bold;
-}
-#setup_error {
-    color: red;
-    font-weight: bold;
-    background-color: #222;
-    padding: 8px 18px;
-}
-#config_link {
-    font-weight: bold;
-    background-color: #222;
-    padding: 8px 18px;
-}
-#screen_container {
-    float: left;
-    margin-right: 10px;
-    margin-bottom: 10px;
-    outline: 1px solid #555;
-}
-#boot_options td, #boot_options th {
-    padding: 1px 7px;
-}
 
-#oses a {
-    color: #fff;
-}
-#oses a span:nth-child(1) {
-    font-weight: bold;
-    color: wheat;
-}
-#oses .th {
-    font-weight: bold;
-}
-#oses a.tr:hover {
-    background-color: #311;
-}
-#oses a span:nth-child(2) {
-    text-align: right;
-}
+/* =================================
+   ICONS
+   ================================= */
 
-.table { display: table }
-.th { display: table-header-group }
-.tr { display: table-row }
-.tr > span { display: table-cell; padding: 2px 5px; white-space: nowrap }
-#oses span:nth-child(10) { white-space: normal }
-
-/* This is the best I managed to do with my little css experience.
-   If you can do better, please send a PR. */
-@media (max-width: 1250px) {
-    #oses span:nth-child(9), #oses span:nth-child(9) {
-        display: none;
-    }
-}
-@media (max-width: 1150px) {
-    #oses span:nth-child(8), #oses span:nth-child(7), #oses span:nth-child(8), #oses span:nth-child(7) {
-        display: none;
-    }
-}
-@media (max-width: 1050px) {
-    #oses span:nth-child(5), #oses span:nth-child(6), #oses span:nth-child(5), #oses span:nth-child(6) {
-        display: none;
-    }
-}
-@media (max-width: 850px) {
-    #oses span:nth-child(4), #oses span:nth-child(4) {
-        display: none;
-    }
-}
-@media (max-width: 750px) {
-    #oses .th span:nth-child(10) {
-        display: none;
-    }
-    #oses span:nth-child(1), #oses span:nth-child(2), #oses span:nth-child(3), #oses span:nth-child(3) div {
-        display: inline;
-    }
-    #oses span:nth-child(2), #oses span:nth-child(3) {
-        font-size: smaller;
-    }
-    #oses span:nth-child(10) {
-        display: block;
-        padding-bottom: 10px;
-    }
-}
-
-label {
-    user-select: none;
-    white-space: nowrap;
-}
-input[type=checkbox] {
-    vertical-align: middle;
-    position: relative;
-    bottom: 1px;
-    margin: 0;
-}
-input[type=number] {
-    width: 75px;
-}
-#filter label {
-    background-color: #444;
-    padding: 2px 4px;
-    border-radius: 4px;
-}
-
-#terminal {
-    max-width: 1024px;
-}
-
-.gui_icon {
-	height: 1em;
-	content: url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 56 50"><path d="M65.6 102.7h15.3v5.1H65.6z" style="fill:white;fill-opacity:1;stroke:none" transform="translate(-64.1 -84.7)"/><path d="M80.9 92.4H118V118H81ZM65 103.6v25.6h38V118H80.8v-14.4z" style="fill:none;stroke:white;stroke-width:2;stroke-linecap:square" transform="translate(-64.1 -84.7)"/><path d="M80.9 92.4h37.9v5.1H80.9zm8.7 21.1v-12.3l7.6 7.6-2.7 1.5 1.9 3.2-1.8 1-2-3.4z" style="fill:white;fill-opacity:1;stroke:none" transform="translate(-64.1 -84.7)"/></svg>');
-}
+.gui_icon,
 .tui_icon {
-	height: 1em;
-	content: url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 55 48"><g style="fill:white"><path d="M91 127h26v5H91z" transform="translate(-64 -85)"/><path d="M118 17h26v5h-26z" transform="rotate(45 70 -120)"/><path d="M-43 139h26v5h-26z" transform="rotate(-45 -134 35)"/></g></svg>');
+    height: 1em;
 }
+
+/* =================================
+   THEATRE / FULLSCREEN MODE
+   ================================= */
 
 .theatre_screen_container {
     position: fixed;
@@ -214,6 +355,7 @@ input[type=number] {
     margin: 0 !important;
     float: none;
 }
+
 .theatre_runtime_options {
     position: fixed;
     width: 100vw;
@@ -221,24 +363,28 @@ input[type=number] {
     left: 0;
     padding: 5px !important;
     z-index: 3;
-    background-color: black;
-    border-bottom: 2px solid #333;
+    background: var(--panel);
+    border-bottom: 2px solid var(--border);
     transform: translate(0%, -50%);
 }
+
 .theatre_runtime_options:hover {
     transform: translate(0%, 0%);
 }
+
 .theatre_runtime_infos {
     position: fixed;
     bottom: 0;
     z-index: 4;
     margin: 0 !important;
     transform: translate(-10px, calc(100% - 65px));
-    opacity: 40%;
+    opacity: 0.4;
 }
+
 .theatre_runtime_infos:hover {
     transform: translate(-10px, -5px);
 }
+
 .theatre_filesystem_panel {
     position: fixed;
     bottom: 0;
@@ -247,19 +393,22 @@ input[type=number] {
     transform: translate(0%, 75%);
     left: 280px;
 }
+
 .theatre_filesystem_panel:hover {
     transform: translate(0%, -5px);
 }
+
 #theatre_background {
     position: fixed;
     width: 100vw;
     height: 100dvh;
     top: 0;
     left: 0;
-    background-color: black;
+    background: #000;
     display: none;
     z-index: 1;
 }
+
 #toggle_ui {
     display: none;
     position: fixed;
@@ -267,21 +416,26 @@ input[type=number] {
     right: 0;
     z-index: 5;
 }
-.theatre_filesystem_panel, .theatre_filesystem_panel {
-    opacity: 40%;
+
+.theatre_filesystem_panel {
+    opacity: 0.4;
 }
-#toggle_ui, .theatre_runtime_options {
-    opacity: 25%;
+
+#toggle_ui,
+.theatre_runtime_options {
+    opacity: 0.25;
 }
+
 #toggle_ui,
 .theatre_runtime_options,
 .theatre_runtime_infos,
 .theatre_filesystem_panel {
     transition: 0.25s;
 }
+
 #toggle_ui:hover,
 .theatre_runtime_options:hover,
 .theatre_runtime_infos:hover,
 .theatre_filesystem_panel:hover {
-    opacity: 100%;
+    opacity: 1;
 }
